@@ -1,5 +1,9 @@
 # Releases
 
+## v0.11.1
+
+- Install the Bake launcher from the `cargo-bake` package, pinned to 0.3.0, in generated workflows. ([#73](https://github.com/base-rs/bake-cargo/pull/73))
+
 ## v0.11.0
 
 **Breaking changes**

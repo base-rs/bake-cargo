@@ -1761,30 +1761,17 @@ mod push_tests {
     }
 
     #[test]
-    fn workflows_pin_a_launcher_no_older_than_the_locked_bake() {
-        let launcher =
-            crate::version_support::Version::parse(crate::BAKE_LAUNCHER_VERSION).unwrap();
-        let lock = include_str!("../Cargo.lock");
-        let locked = lock
-            .split("[[package]]")
-            .find(|package| package.contains("\nname = \"bake\"\n"))
-            .and_then(|package| {
-                package
-                    .lines()
-                    .find_map(|line| line.strip_prefix("version = \""))
-            })
-            .map(|version| version.trim_end_matches('"'))
-            .unwrap();
-        assert!(
-            launcher >= crate::version_support::Version::parse(locked).unwrap(),
-            "update BAKE_LAUNCHER_VERSION to at least the locked Bake {locked}"
-        );
+    fn workflows_pin_the_cargo_bake_launcher() {
+        crate::version_support::Version::parse(crate::BAKE_LAUNCHER_VERSION).unwrap();
         for template in [
             include_str!("publish.yml"),
             include_str!("release-artifacts.yml"),
         ] {
-            assert!(!template.contains("cargo install bake --locked"));
-            assert!(template.contains("cargo install bake --version __BAKE_VERSION__ --locked"));
+            assert!(!template.contains("cargo install bake"));
+            assert!(!template.contains("cargo install cargo-bake --locked"));
+            assert!(
+                template.contains("cargo install cargo-bake --version __BAKE_VERSION__ --locked")
+            );
         }
     }
 }

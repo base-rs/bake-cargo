@@ -19,10 +19,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: clippy, llvm-tools-preview, rustfmt
-          # Invalidate caches containing the retired socketry-cargo-bake launcher.
-          cache-shared-key: coverage-bake-launcher-v2
+          # Start new caches: older ones hold `cargo-bake` installed from `bake`, which blocks installing it from `cargo-bake`.
+          cache-shared-key: coverage-cargo-bake-v1
       - name: Install Bake launcher
-        run: cargo install bake --locked
+        run: cargo install cargo-bake --locked
       - name: Install coverage tool
         run: cargo install cargo-llvm-cov --locked
       - run: cargo fmt --all -- --check
@@ -60,9 +60,9 @@ jobs:
           fetch-depth: 0
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
-          cache-shared-key: license-bake-launcher-v1
+          cache-shared-key: license-cargo-bake-v1
       - name: Install Bake launcher
-        run: cargo install bake --locked
+        run: cargo install cargo-bake --locked
       - name: Check license files and Rust source headers
         run: cargo bake --locked license:check
 

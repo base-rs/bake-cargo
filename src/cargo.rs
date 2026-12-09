@@ -546,10 +546,10 @@ reviewers = ["Team:123"]
         assert!(workflow.contains("BAKE_SHA: ${{ github.sha }}"));
         assert!(workflow.contains("github.event.pull_request.base.sha || github.event.before"));
         assert!(workflow.contains(&format!(
-            "cargo install bake --version {} --locked",
+            "cargo install cargo-bake --version {} --locked",
             crate::BAKE_LAUNCHER_VERSION
         )));
-        assert!(!workflow.contains("cargo install bake --locked"));
+        assert!(!workflow.contains("cargo install bake"));
         assert_eq!(workflow.matches("persist-credentials: false").count(), 2);
         assert!(workflow.contains("cargo bake --locked cargo:release:detect"));
         assert!(workflow.contains("Validate release candidate"));

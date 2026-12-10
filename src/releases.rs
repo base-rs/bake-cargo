@@ -142,16 +142,18 @@ pub mod github {
         }
 
         let output = run_with_notes(command, notes)?;
+        let created = matches!(action, ReleaseAction::Create);
         if !output.status.success() {
             return Err(Error::new(format!(
                 "GitHub release {} failed: {}",
-                if matches!(action, ReleaseAction::Create) {
-                    "creation"
-                } else {
-                    "update"
-                },
+                if created { "creation" } else { "update" },
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
+        }
+        if created {
+            tracing::info!(tag, draft, "Created the GitHub Release");
+        } else {
+            tracing::info!(tag, draft, "Updated the GitHub Release");
         }
 
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())

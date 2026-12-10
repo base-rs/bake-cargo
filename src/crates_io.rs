@@ -157,6 +157,7 @@ fn configure_trusted_publisher_at(
         .into_json()
         .map_err(|error| Error::new(format!("could not decode crates.io response: {error}")))?;
 
+    tracing::info!(package, "Registered the trusted publisher on crates.io");
     Ok(json!({"status": "created", "github_config": response.github_config}))
 }
 
@@ -177,6 +178,11 @@ fn set_trusted_publishing_only_at(package: &str, required: bool, api: &str) -> R
         .into_json::<Value>()
         .map_err(|error| Error::new(format!("could not decode crates.io response: {error}")))?;
 
+    tracing::info!(
+        package,
+        required,
+        "Set crates.io's trusted-publishing-only requirement"
+    );
     Ok(json!({
         "status": "updated",
         "crate": package,

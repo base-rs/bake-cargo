@@ -133,14 +133,32 @@ pub fn pending_packages(context: &mut Context, version: String) -> Result<Value>
 }
 
 /// Publish remaining workspace packages, create the release tag, and sync the GitHub Release.
+///
+/// With `--dry`, report what it would do without publishing, tagging, or
+/// changing the GitHub Release: the same report, marked `dry`, with the
+/// packages it would publish and no release URL.
 #[bake::task(name = "cargo:release:publish")]
-pub fn publish_release(context: &mut Context, version: String, sha: String) -> Result<Value> {
+pub fn publish_release(
+    context: &mut Context,
+    version: String,
+    sha: String,
+    #[bake(default = false)] dry: bool,
+) -> Result<Value> {
     if sha.is_empty() || sha.chars().any(char::is_control) {
         return Err(Error::new("release commit must be a nonempty Git revision"));
     }
 
     let tag = crate::release_tag(context, &version)?;
     let (pending, published) = publication_state(context, &version)?;
+    if dry {
+        return Ok(json!({
+            "dry": true,
+            "tag": tag,
+            "published": pending.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
+            "already_published": published.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
+            "github_release": Value::Null,
+        }));
+    }
     let mut published_packages = Vec::new();
     if !pending.is_empty() {
         let mut arguments = vec![
@@ -153,9 +171,11 @@ pub fn publish_release(context: &mut Context, version: String, sha: String) -> R
         }
         run_cargo_arguments(context, &arguments)?;
         published_packages.extend(pending.iter().map(|package| package.name.as_str()));
+        tracing::info!(packages = ?published_packages, version, "Published to crates.io");
     }
 
     create_release_tag(context, &tag, &sha)?;
+    tracing::info!(tag, sha, "Pushed the release tag");
     let url = crate::releases::github::release(
         context,
         tag.clone(),
@@ -164,6 +184,7 @@ pub fn publish_release(context: &mut Context, version: String, sha: String) -> R
     )?;
 
     Ok(json!({
+        "dry": false,
         "tag": tag,
         "published": published_packages,
         "already_published": published.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
@@ -955,7 +976,7 @@ mod tests {
                 .contains(expected)
         );
         assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha)
+            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
                 .unwrap_err()
                 .to_string()
                 .contains(expected)
@@ -973,7 +994,8 @@ mod tests {
             publish_release(
                 &mut context(&project),
                 "1.2.3".to_owned(),
-                "HEAD".to_owned()
+                "HEAD".to_owned(),
+                false
             )
             .unwrap_err()
             .to_string()
@@ -1015,8 +1037,13 @@ mod tests {
         install_gh(&project, &mut environment);
         let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
         set_crates_io_api(&mut environment, &api);
-        let result =
-            publish_release(&mut context(&project), "0.1.0".to_owned(), sha.clone()).unwrap();
+        let result = publish_release(
+            &mut context(&project),
+            "0.1.0".to_owned(),
+            sha.clone(),
+            false,
+        )
+        .unwrap();
 
         assert_eq!(result["tag"], "base-v0.1.0");
         assert_eq!(
@@ -1484,6 +1511,48 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_publish_reports_the_plan_without_acting() {
+        let mut environment = Environment::new();
+        let project = Project::new();
+        project.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"1.2.3\"\nedition = \"2024\"\n",
+        );
+        for name in ["alpha", "beta"] {
+            project.write(
+                format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion.workspace = true\nedition.workspace = true\n"),
+            );
+            project.write(format!("{name}/src/lib.rs"), "// fixture\n");
+        }
+        project.write("releases.md", "# Releases\n\n## v1.2.3\n\nRelease notes.\n");
+        prepare_workspace(&project, &mut environment);
+        let _base = initialize_git(&project, true);
+        let sha = git_ok(&project, &["rev-parse", "HEAD"]);
+        let (api, server) = crate::crates_io::tests::mock_server(vec![
+            (200, r#"{"versions":[{"num":"1.2.3"}]}"#),
+            (404, "crate not found"),
+        ]);
+        set_crates_io_api(&mut environment, &api);
+
+        let result =
+            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, true).unwrap();
+
+        assert_eq!(result["dry"], true);
+        assert_eq!(result["tag"], "v1.2.3");
+        assert_eq!(result["published"], json!(["beta"]));
+        assert_eq!(result["already_published"], json!(["alpha"]));
+        assert_eq!(result["github_release"], Value::Null);
+        assert!(!project.cargo_arguments().contains("publish"));
+        assert!(
+            !git(&project, &["rev-parse", "refs/tags/v1.2.3"])
+                .status
+                .success()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
     fn publishes_remaining_packages_tags_the_commit_and_creates_a_release() {
         let mut environment = Environment::new();
         let project = Project::new();
@@ -1509,7 +1578,8 @@ mod tests {
         ]);
         set_crates_io_api(&mut environment, &api);
 
-        let result = publish_release(&mut context(&project), "1.2.3".to_owned(), sha).unwrap();
+        let result =
+            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false).unwrap();
 
         assert_eq!(result["tag"], "v1.2.3");
         assert_eq!(result["published"], json!(["beta"]));
@@ -1554,8 +1624,13 @@ mod tests {
         assert_eq!(pending, json!({"has_packages": false, "packages": []}));
         assert_eq!(fs::read_to_string(output).unwrap(), "has_packages=false\n");
 
-        let result =
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha.clone()).unwrap();
+        let result = publish_release(
+            &mut context(&project),
+            "1.2.3".to_owned(),
+            sha.clone(),
+            false,
+        )
+        .unwrap();
 
         assert_eq!(result["published"], json!([]));
         assert_eq!(result["already_published"], json!(["fixture"]));
@@ -1577,16 +1652,36 @@ mod tests {
         prepare_workspace(&project, &mut environment);
         let sha = initialize_git(&project, false);
         assert!(
-            publish_release(&mut context(&project), "invalid".to_owned(), sha.clone()).is_err()
+            publish_release(
+                &mut context(&project),
+                "invalid".to_owned(),
+                sha.clone(),
+                false
+            )
+            .is_err()
         );
         let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
         set_crates_io_api(&mut environment, &api);
         environment.set("BAKE_TEST_CARGO_FAILURE", "publish");
-        assert!(publish_release(&mut context(&project), "1.2.3".to_owned(), sha.clone()).is_err());
+        assert!(
+            publish_release(
+                &mut context(&project),
+                "1.2.3".to_owned(),
+                sha.clone(),
+                false
+            )
+            .is_err()
+        );
         server.join().unwrap();
 
         assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), "".to_owned()).is_err()
+            publish_release(
+                &mut context(&project),
+                "1.2.3".to_owned(),
+                "".to_owned(),
+                false
+            )
+            .is_err()
         );
         assert!(run_git(&context(&project), &["not-a-git-command".to_owned()]).is_err());
     }
@@ -1649,7 +1744,7 @@ mod tests {
         set_crates_io_api(&mut environment, &api);
 
         assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha)
+            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
                 .unwrap_err()
                 .to_string()
                 .contains("git push origin refs/tags/v1.2.3 failed")
@@ -1717,7 +1812,7 @@ mod tests {
         set_crates_io_api(&mut environment, &api);
 
         assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha)
+            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
                 .unwrap_err()
                 .to_string()
                 .contains("GitHub release creation failed")

@@ -106,6 +106,49 @@ impl Default for Project {
 static ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serialize tests that temporarily alter process environment variables.
+/// A subscriber that enables every event and discards it, so tests run the
+/// code that records a task's side effects, which `tracing` skips when no
+/// subscriber listens.
+struct Listening;
+
+impl tracing::Subscriber for Listening {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn the_listening_subscriber_accepts_spans() {
+    tracing::subscriber::with_default(Listening, || {
+        let span = tracing::info_span!("task", name = tracing::field::Empty);
+        span.record("name", "publish");
+        span.follows_from(&tracing::info_span!("release"));
+        let _entered = span.enter();
+        tracing::info!("Published");
+    });
+}
+
+fn listen_to_diagnostics() {
+    static LISTENING: std::sync::Once = std::sync::Once::new();
+    LISTENING.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Listening);
+    });
+}
+
 pub struct Environment {
     _lock: MutexGuard<'static, ()>,
     original: HashMap<OsString, Option<OsString>>,
@@ -113,6 +156,7 @@ pub struct Environment {
 
 impl Environment {
     pub fn new() -> Self {
+        listen_to_diagnostics();
         Self {
             _lock: ENVIRONMENT_LOCK
                 .lock()

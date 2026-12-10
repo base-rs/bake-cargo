@@ -139,6 +139,7 @@ fn open_pull_request(context: &Context, bump: &Bump, base: &str, bumped: &Value)
         "git",
         &["push", "--set-upstream", "origin", &branch],
     )?;
+    tracing::info!(branch, "Pushed the release branch");
     let pull_request = run(
         context,
         "gh",
@@ -146,6 +147,7 @@ fn open_pull_request(context: &Context, bump: &Bump, base: &str, bumped: &Value)
             "pr", "create", "--base", base, "--head", &branch, "--title", &subject, "--body", &body,
         ],
     )?;
+    tracing::info!(pull_request, "Opened the release pull request");
 
     Ok(json!({
         "version": version,

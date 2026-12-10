@@ -63,6 +63,7 @@ pub fn create_package_archive(context: &mut Context, package: String) -> Result<
 #[bake::task]
 pub fn publish(context: &mut Context, package: String) -> Result<String> {
     cargo_helpers::run_cargo(context, ["publish", "--locked", "--package", &package])?;
+    tracing::info!(package, "Published to crates.io");
     Ok(format!("Published {package}"))
 }
 
@@ -82,6 +83,7 @@ pub fn bootstrap(
     crates_io::validate_trusted_publisher_inputs(&package, &workflow, &environment)?;
     cargo_helpers::run_cargo(context, ["publish", "--locked", "--package", &package])
         .map_err(|error| Error::new(format!("initial crates.io publication failed: {error}")))?;
+    tracing::info!(package, "Published to crates.io");
 
     let configuration = crates_io::configure_trusted_publisher(
             &package,

@@ -880,7 +880,11 @@ pub(crate) fn github_api(
     if let Some(body) = body {
         write_api_input(child.stdin.take(), body)?;
     }
-    read_api_response(method, path, || child.wait_with_output())
+    let response = read_api_response(method, path, || child.wait_with_output())?;
+    if method != "GET" {
+        tracing::info!(method, path, "Changed GitHub repository settings");
+    }
+    Ok(response)
 }
 
 fn read_api_response(

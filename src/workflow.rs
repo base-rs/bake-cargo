@@ -349,6 +349,23 @@ fn create_release_tag(context: &Context, tag: &str, sha: &str) -> Result<()> {
     let arguments = push_arguments(&reference, |name| std::env::var_os(name));
     // Name the push without the credential configuration, which only adds noise.
     run_git_as(context, &arguments, &format!("push origin {reference}"))
+        .map_err(|error| explain_tag_push_failure(error, tag, sha))
+}
+
+/// Explain the one tag push failure the workflow cannot fix itself (#59):
+/// GitHub refuses a tag whose commit has workflow files that differ from the
+/// default branch's, because the Actions token never has the `workflows`
+/// permission. By then the packages are published, so the release is
+/// finished by pushing the tag with another credential and re-running.
+fn explain_tag_push_failure(error: Error, tag: &str, sha: &str) -> Error {
+    if !error.to_string().contains("workflows` permission")
+        && !error.to_string().contains("workflows permission")
+    {
+        return error;
+    }
+    Error::new(format!(
+        "GitHub refused the release tag because {sha}'s workflow files differ from the default branch's, which the workflow's token may not push; the packages are published. Push the tag yourself with `git tag -a {tag} {sha} -m \"Release {tag}\" && git push origin {tag}`, then re-run this job, which keeps a tag that already names this commit and updates the GitHub Release: {error}"
+    ))
 }
 
 /// Push one reference. In GitHub Actions, generated workflows check out without persisting credentials, so a nonempty `GH_TOKEN` authenticates this push through a credential helper scoped to the workflow's GitHub server, which reads the token from the environment and keeps it out of command arguments. Elsewhere, the user's own git credentials apply.
@@ -1572,6 +1589,39 @@ mod tests {
             publish_release(&mut context(&project), "1.2.3".to_owned(), "".to_owned()).is_err()
         );
         assert!(run_git(&context(&project), &["not-a-git-command".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn explains_a_tag_push_refused_for_changed_workflows() {
+        let refused = Error::new(
+            "git push origin refs/tags/v1.2.3 failed: ! [remote rejected] v1.2.3 -> v1.2.3 (refusing to allow a GitHub App to create or update workflow `.github/workflows/test.yml` without `workflows` permission)",
+        );
+        let explained = explain_tag_push_failure(refused, "v1.2.3", "abc123").to_string();
+        assert!(
+            explained.contains("the packages are published"),
+            "{explained}"
+        );
+        assert!(
+            explained.contains(
+                "git tag -a v1.2.3 abc123 -m \"Release v1.2.3\" && git push origin v1.2.3"
+            )
+        );
+        assert!(explained.contains("without `workflows` permission"));
+
+        let older = Error::new(
+            "refusing to allow a GitHub App to create or update workflow without workflows permission",
+        );
+        assert!(
+            explain_tag_push_failure(older, "v1.2.3", "abc123")
+                .to_string()
+                .contains("re-run this job")
+        );
+
+        let other = Error::new("git push origin refs/tags/v1.2.3 failed: network unreachable");
+        assert_eq!(
+            explain_tag_push_failure(other, "v1.2.3", "abc123").to_string(),
+            "git push origin refs/tags/v1.2.3 failed: network unreachable"
+        );
     }
 
     #[test]

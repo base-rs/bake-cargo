@@ -1,5 +1,10 @@
 # Releases
 
+## v0.13.0
+
+- Give the release pull request and publication results readable text forms. ([#80](https://github.com/base-rs/bake-cargo/pull/80))
+- Run tasks with bake::main(), which reports errors through base-console. ([#79](https://github.com/base-rs/bake-cargo/pull/79))
+
 ## v0.12.0
 
 - Log release and publishing side effects, and add cargo:release:publish --dry. ([#77](https://github.com/base-rs/bake-cargo/pull/77))

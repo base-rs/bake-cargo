@@ -25,9 +25,9 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "bake"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b392faa54f8bdfee4e98b3e7b692ad9676604658ba61bf0b70cda25c2999d21a"
+checksum = "8fd8ae755702de5acf0b5e98f3f38a49bae33dbb57e690a51fab5d042577d9d3"
 dependencies = [
  "bake-macros",
  "base-console",
@@ -40,9 +40,9 @@ dependencies = [
 
 [[package]]
 name = "bake-agent-context"
-version = "0.4.3"
+version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c8d805e02acc3a3121a702ea9545c1efe23dfcb955fab58dc0117ca4aa2a145"
+checksum = "bc83be7952c5f6863885319ed444ce9364c8f0bfcd7d07827f5b39cefb9c82d5"
 dependencies = [
  "bake",
  "base-markdown",
@@ -78,9 +78,9 @@ dependencies = [
 
 [[package]]
 name = "bake-license"
-version = "0.2.10"
+version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9af16376ce5a8009ae4a058984cdabdbc0f19333df27252810b08d53ca6f861"
+checksum = "c907ffd64928dd921b217737445f253ad0b38aa270fbba58f9f7c26b77f4f8c3"
 dependencies = [
  "bake",
  "base-markdown",
@@ -91,9 +91,9 @@ dependencies = [
 
 [[package]]
 name = "bake-macros"
-version = "0.24.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16d89548ca307074bd8230738a3ba59e9df5be10e7bd6c087bc74167873e6080"
+checksum = "ba0aa1e4c8ec42d0502d00200c3573e73e08a8b1c74369bad29fcc426fea7db9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -102,9 +102,9 @@ dependencies = [
 
 [[package]]
 name = "bake-markdown"
-version = "0.6.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb954a7e1e164bab8c4eca17399a2e79848b6b3b3a27afc89b35ec71b8130d5"
+checksum = "9c08f0a573be3bec0b2adfa10922ac15aeafbf05a00a2da6e26ef72a23c773b7"
 dependencies = [
  "bake",
  "base-markdown",
@@ -112,9 +112,9 @@ dependencies = [
 
 [[package]]
 name = "bake-readme"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf45804a14a7f2cb67444b40ac6eb91a80b00dc0e8e44a595e54c7a1d3737a5"
+checksum = "6b84cf7ab2f305dd62bb4a16fe289963554d466605cbdebd3de2357082ca7959"
 dependencies = [
  "bake",
  "base-markdown",
@@ -124,9 +124,9 @@ dependencies = [
 
 [[package]]
 name = "bake-releases"
-version = "0.3.10"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8afa510a7ef7b02aa070a7715473ac5e3835b57d13c7312a59f48f0ab04e3686"
+checksum = "d77ed3e945747af8af100ffb7e65ba985b912dfa5f110347d70392634a5a90f7"
 dependencies = [
  "bake",
  "base-markdown",
@@ -136,9 +136,9 @@ dependencies = [
 
 [[package]]
 name = "bake-test"
-version = "0.3.7"
+version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48d41c9dc36d460ea2d920eca6cdc5f1178f515ce2a85f9aa6b58cd3e27781d2"
+checksum = "5d2802150f6ba9de1308c21d02333dabde8c90b84c259dc3002b9c885ec32891"
 dependencies = [
  "bake",
  "serde_json",
@@ -160,9 +160,9 @@ dependencies = [
 
 [[package]]
 name = "base-design"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46f2f8db06d87ff80f4f96e56336afcb338b96b444ee8de7fe8919601e8de9b9"
+checksum = "029955f4d9aaab2cddb9d338ff89e1e28526dbefea61837c1326dccaa36e57fb"
 
 [[package]]
 name = "base-markdown"
@@ -175,9 +175,9 @@ dependencies = [
 
 [[package]]
 name = "base-project"
-version = "0.1.8"
+version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dea130e6165e2833d9f1d2ca90bdae6246001abb19b525f7ba92f2e142bc1b1b"
+checksum = "829375f3917d393172f9617876f28e7eed70907b2a72ab8744e2b5699b572a69"
 dependencies = [
  "bake",
  "bake-agent-context",
@@ -193,9 +193,9 @@ dependencies = [
 
 [[package]]
 name = "base-security"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cafbfb3e7e5ce421ad36126cde1382cf6e5c994e17ca25701bc8a94fe24650e"
+checksum = "cbb846f2a4993cb9cc24cf7647ce52a497b2f59db17c42b5e071c9d98560d86a"
 
 [[package]]
 name = "base64"

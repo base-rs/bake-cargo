@@ -166,6 +166,10 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.13.1
+
+- Name the managed rulesets after bake-cargo, and rename them from their former Socketry names. ([#83](https://github.com/base-rs/bake-cargo/pull/83))
+
 ### v0.13.0
 
 - Give the release pull request and publication results readable text forms. ([#80](https://github.com/base-rs/bake-cargo/pull/80))
@@ -176,10 +180,6 @@ See [releases.md](releases.md) for the full release history.
 - Log release and publishing side effects, and add cargo:release:publish --dry. ([#77](https://github.com/base-rs/bake-cargo/pull/77))
 - Explain how to finish a release when GitHub refuses the tag for changed workflows. ([#76](https://github.com/base-rs/bake-cargo/pull/76))
 - Accept any `bake`, `bake-releases`, and `bake-license` from their current minimums, without upper bounds. ([#75](https://github.com/base-rs/bake-cargo/pull/75))
-
-### v0.11.1
-
-- Install the Bake launcher from the `cargo-bake` package, pinned to 0.3.0, in generated workflows. ([#73](https://github.com/base-rs/bake-cargo/pull/73))
 
 <!-- bake-readme:releases:end -->
 

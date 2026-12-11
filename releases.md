@@ -1,5 +1,9 @@
 # Releases
 
+## v0.13.1
+
+- Name the managed rulesets after bake-cargo, and rename them from their former Socketry names. ([#83](https://github.com/base-rs/bake-cargo/pull/83))
+
 ## v0.13.0
 
 - Give the release pull request and publication results readable text forms. ([#80](https://github.com/base-rs/bake-cargo/pull/80))

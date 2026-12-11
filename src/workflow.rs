@@ -3,6 +3,7 @@
 
 use bake::{Context, Error, Result, Value};
 use serde_json::json;
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -143,21 +144,27 @@ pub fn publish_release(
     version: String,
     sha: String,
     #[bake(default = false)] dry: bool,
-) -> Result<Value> {
+) -> Result<Publication> {
     if sha.is_empty() || sha.chars().any(char::is_control) {
         return Err(Error::new("release commit must be a nonempty Git revision"));
     }
 
     let tag = crate::release_tag(context, &version)?;
     let (pending, published) = publication_state(context, &version)?;
+    let names = |packages: &[WorkspacePackage]| -> Vec<String> {
+        packages
+            .iter()
+            .map(|package| package.name.clone())
+            .collect()
+    };
     if dry {
-        return Ok(json!({
-            "dry": true,
-            "tag": tag,
-            "published": pending.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
-            "already_published": published.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
-            "github_release": Value::Null,
-        }));
+        return Ok(Publication {
+            dry: true,
+            tag,
+            published: names(&pending),
+            already_published: names(&published),
+            github_release: None,
+        });
     }
     let mut published_packages = Vec::new();
     if !pending.is_empty() {
@@ -170,7 +177,7 @@ pub fn publish_release(
             arguments.extend(["--exclude".to_owned(), package.name.clone()]);
         }
         run_cargo_arguments(context, &arguments)?;
-        published_packages.extend(pending.iter().map(|package| package.name.as_str()));
+        published_packages = names(&pending);
         tracing::info!(packages = ?published_packages, version, "Published to crates.io");
     }
 
@@ -183,13 +190,55 @@ pub fn publish_release(
         false,
     )?;
 
-    Ok(json!({
-        "dry": false,
-        "tag": tag,
-        "published": published_packages,
-        "already_published": published.iter().map(|package| package.name.as_str()).collect::<Vec<_>>(),
-        "github_release": url,
-    }))
+    Ok(Publication {
+        dry: false,
+        tag,
+        published: published_packages,
+        already_published: names(&published),
+        github_release: Some(url),
+    })
+}
+
+/// What `cargo:release:publish` did, or with `--dry` would do.
+#[derive(Debug, serde::Serialize)]
+pub struct Publication {
+    /// Whether this is a preview, which changed nothing and has no GitHub
+    /// Release.
+    pub dry: bool,
+    /// The release tag.
+    pub tag: String,
+    /// The packages published to crates.io, or that would be.
+    pub published: Vec<String>,
+    /// The packages whose version was already on crates.io.
+    pub already_published: Vec<String>,
+    /// The GitHub Release's URL, or `None` for a preview.
+    pub github_release: Option<String>,
+}
+
+impl fmt::Display for Publication {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list = |packages: &[String]| {
+            if packages.is_empty() {
+                "none".to_owned()
+            } else {
+                packages.join(", ")
+            }
+        };
+        // A preview has no GitHub Release, and a real run always has one.
+        let (release, action) = match &self.github_release {
+            None => (
+                format!("Would release {}; nothing was changed.", self.tag),
+                "Would publish",
+            ),
+            Some(url) => (format!("Released {}: {url}", self.tag), "Published"),
+        };
+        write!(
+            formatter,
+            "{release}\n{action} to crates.io: {}\nAlready published: {}",
+            list(&self.published),
+            list(&self.already_published)
+        )
+    }
 }
 
 fn publication_state(
@@ -1044,6 +1093,7 @@ mod tests {
             false,
         )
         .unwrap();
+        let result = serde_json::to_value(&result).unwrap();
 
         assert_eq!(result["tag"], "base-v0.1.0");
         assert_eq!(
@@ -1537,6 +1587,11 @@ mod tests {
 
         let result =
             publish_release(&mut context(&project), "1.2.3".to_owned(), sha, true).unwrap();
+        assert_eq!(
+            result.to_string(),
+            "Would release v1.2.3; nothing was changed.\nWould publish to crates.io: beta\nAlready published: alpha"
+        );
+        let result = serde_json::to_value(&result).unwrap();
 
         assert_eq!(result["dry"], true);
         assert_eq!(result["tag"], "v1.2.3");
@@ -1580,6 +1635,11 @@ mod tests {
 
         let result =
             publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false).unwrap();
+        assert_eq!(
+            result.to_string(),
+            "Released v1.2.3: https://github.com/socketry/fixture/releases/tag/v1.2.3\nPublished to crates.io: beta\nAlready published: alpha"
+        );
+        let result = serde_json::to_value(&result).unwrap();
 
         assert_eq!(result["tag"], "v1.2.3");
         assert_eq!(result["published"], json!(["beta"]));
@@ -1631,6 +1691,13 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(
+            result
+                .to_string()
+                .ends_with("\nPublished to crates.io: none\nAlready published: fixture"),
+            "{result}"
+        );
+        let result = serde_json::to_value(&result).unwrap();
 
         assert_eq!(result["published"], json!([]));
         assert_eq!(result["already_published"], json!(["fixture"]));

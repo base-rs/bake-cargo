@@ -166,6 +166,11 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.13.0
+
+- Give the release pull request and publication results readable text forms. ([#80](https://github.com/base-rs/bake-cargo/pull/80))
+- Run tasks with bake::main(), which reports errors through base-console. ([#79](https://github.com/base-rs/bake-cargo/pull/79))
+
 ### v0.12.0
 
 - Log release and publishing side effects, and add cargo:release:publish --dry. ([#77](https://github.com/base-rs/bake-cargo/pull/77))
@@ -175,16 +180,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.11.1
 
 - Install the Bake launcher from the `cargo-bake` package, pinned to 0.3.0, in generated workflows. ([#73](https://github.com/base-rs/bake-cargo/pull/73))
-
-### v0.11.0
-
-**Breaking changes**
-
-- `cargo:release:detect` fails when the release's section of `releases.md` is not the one `releases:update` generates from the target branch's history. A release pull request whose notes were edited by hand, or that was opened before another change was merged, must be prepared again with `cargo:release:*` from the updated branch. ([#71](https://github.com/base-rs/bake-cargo/pull/71))
-
-**Changes**
-
-- Verify generated release notes when detecting a release, and refuse to start a release with nothing to release. ([#71](https://github.com/base-rs/bake-cargo/pull/71))
 
 <!-- bake-readme:releases:end -->
 

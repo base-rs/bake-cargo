@@ -7,25 +7,35 @@ use base_markdown::{
     stream::{EventKind, Tag},
 };
 use serde_json::json;
+use std::fmt;
 use std::fs;
 
 use crate::version_support::Component;
 
 /// Bump the patch version, commit it with the release trailer, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:patch")]
-pub fn patch(context: &mut Context, #[bake(default = "main")] branch: String) -> Result<Value> {
+pub fn patch(
+    context: &mut Context,
+    #[bake(default = "main")] branch: String,
+) -> Result<ReleasePullRequest> {
     start(context, Bump::Component(Component::Patch), &branch)
 }
 
 /// Bump the minor version, commit it with the release trailer, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:minor")]
-pub fn minor(context: &mut Context, #[bake(default = "main")] branch: String) -> Result<Value> {
+pub fn minor(
+    context: &mut Context,
+    #[bake(default = "main")] branch: String,
+) -> Result<ReleasePullRequest> {
     start(context, Bump::Component(Component::Minor), &branch)
 }
 
 /// Bump the major version, commit it with the release trailer, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:major")]
-pub fn major(context: &mut Context, #[bake(default = "main")] branch: String) -> Result<Value> {
+pub fn major(
+    context: &mut Context,
+    #[bake(default = "main")] branch: String,
+) -> Result<ReleasePullRequest> {
     start(context, Bump::Component(Component::Major), &branch)
 }
 
@@ -39,7 +49,7 @@ pub fn bump(
     )]
     version: String,
     #[bake(default = "main")] branch: String,
-) -> Result<Value> {
+) -> Result<ReleasePullRequest> {
     start(context, Bump::Version(version), &branch)
 }
 
@@ -72,7 +82,7 @@ impl Bump {
 /// with one commit carrying the `Release: {tag}` trailer, validated by
 /// `prepare`, pushed, and opened as a pull request whose body ends with the
 /// same trailer so a squash merge configured to use the body keeps it.
-fn start(context: &mut Context, bump: Bump, base: &str) -> Result<Value> {
+fn start(context: &mut Context, bump: Bump, base: &str) -> Result<ReleasePullRequest> {
     crate::github::validate_branch(base)?;
     let status = run(
         context,
@@ -102,7 +112,12 @@ fn start(context: &mut Context, bump: Bump, base: &str) -> Result<Value> {
 }
 
 /// Commit the bumped version, validate it, push, and open the pull request.
-fn open_pull_request(context: &Context, bump: &Bump, base: &str, bumped: &Value) -> Result<Value> {
+fn open_pull_request(
+    context: &Context,
+    bump: &Bump,
+    base: &str,
+    bumped: &Value,
+) -> Result<ReleasePullRequest> {
     let version = new_version(bumped)?;
     let tag = crate::release_tag(context, &version)?;
     let branch = format!("release-{tag}");
@@ -149,14 +164,47 @@ fn open_pull_request(context: &Context, bump: &Bump, base: &str, bumped: &Value)
     )?;
     tracing::info!(pull_request, "Opened the release pull request");
 
-    Ok(json!({
-        "version": version,
-        "tag": tag,
-        "branch": branch,
-        "packages": prepared.packages,
-        "pull_request": pull_request,
-        "next": format!("Review and merge the pull request, keeping the {trailer} trailer on the merged commit, then approve the publishing environment deployment."),
-    }))
+    Ok(ReleasePullRequest {
+        next: format!(
+            "Review and merge the pull request, keeping the {trailer} trailer on the merged commit, then approve the publishing environment deployment."
+        ),
+        version,
+        tag,
+        branch,
+        packages: prepared.packages,
+        pull_request,
+    })
+}
+
+/// The release pull request that `cargo:release:patch`, `minor`, `major`, and
+/// `bump` open, and what to do next.
+#[derive(Debug, serde::Serialize)]
+pub struct ReleasePullRequest {
+    /// The new workspace version.
+    pub version: String,
+    /// The tag that publishing will create.
+    pub tag: String,
+    /// The pushed release branch.
+    pub branch: String,
+    /// The packages the release publishes.
+    pub packages: Vec<String>,
+    /// The pull request's URL.
+    pub pull_request: String,
+    /// What to do next to finish the release.
+    pub next: String,
+}
+
+impl fmt::Display for ReleasePullRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Opened {} to release {} ({}).\nNext: {}",
+            self.pull_request,
+            self.tag,
+            self.packages.join(", "),
+            self.next
+        )
+    }
 }
 
 fn new_version(result: &Value) -> Result<String> {
@@ -489,7 +537,7 @@ mod tests {
         #[test]
         fn opens_a_release_pull_request_for_each_kind_of_bump() {
             let mut environment = Environment::new();
-            type Task = fn(&mut Context) -> Result<serde_json::Value>;
+            type Task = fn(&mut Context) -> Result<super::super::ReleasePullRequest>;
             let cases: [(&str, Task, &str, &str); 4] = [
                 (
                     "patch",
@@ -518,7 +566,14 @@ mod tests {
             ];
             for (name, task, version, subject) in cases {
                 let fixture = Fixture::new(&mut environment);
-                let result = task(&mut fixture.context()).unwrap();
+                let pull_request = task(&mut fixture.context()).unwrap();
+                assert!(
+                    pull_request.to_string().starts_with(
+                        "Opened https://github.com/socketry/fixture/pull/7 to release v"
+                    ),
+                    "{pull_request}"
+                );
+                let result = serde_json::to_value(pull_request).unwrap();
                 let tag = format!("v{version}");
                 let branch = format!("release-{tag}");
                 assert_eq!(result["version"], version, "{name}");
@@ -705,8 +760,8 @@ mod tests {
             .unwrap();
             server.join().unwrap();
             assert_eq!(
-                (result["version"].as_str(), result["tag"].as_str()),
-                (Some("1.2.3"), Some("v1.2.3"))
+                (result.version.as_str(), result.tag.as_str()),
+                ("1.2.3", "v1.2.3")
             );
             assert_eq!(
                 git(root, &["log", "-1", "--format=%s"]),

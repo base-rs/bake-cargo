@@ -224,7 +224,7 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
         project.run(&["cargo:setup:workflow"]),
         "cargo:setup:workflow",
     );
-    let plan = project.run_with_fake_gh(&["cargo:setup:github:plan"]);
+    let plan = project.run_with_fake_gh(&["cargo:setup:github:plan", "::", "output:json"]);
     let plan_output = String::from_utf8_lossy(&plan.stdout).into_owned();
     assert_success(plan, "cargo:setup:github:plan");
     // Maintainers merge their own pull requests once checks pass by default.

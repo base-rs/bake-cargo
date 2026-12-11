@@ -166,6 +166,12 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.12.0
+
+- Log release and publishing side effects, and add cargo:release:publish --dry. ([#77](https://github.com/base-rs/bake-cargo/pull/77))
+- Explain how to finish a release when GitHub refuses the tag for changed workflows. ([#76](https://github.com/base-rs/bake-cargo/pull/76))
+- Accept any `bake`, `bake-releases`, and `bake-license` from their current minimums, without upper bounds. ([#75](https://github.com/base-rs/bake-cargo/pull/75))
+
 ### v0.11.1
 
 - Install the Bake launcher from the `cargo-bake` package, pinned to 0.3.0, in generated workflows. ([#73](https://github.com/base-rs/bake-cargo/pull/73))
@@ -179,11 +185,6 @@ See [releases.md](releases.md) for the full release history.
 **Changes**
 
 - Verify generated release notes when detecting a release, and refuse to start a release with nothing to release. ([#71](https://github.com/base-rs/bake-cargo/pull/71))
-
-### v0.10.0
-
-- Allow only squash merges in `cargo:setup:github:apply`, which now disables merge commits and rebase merging in the repository settings and allows only `squash` in the branch ruleset's pull request rule, so release notes can be generated from squash commit subjects. Rerun the task, after reviewing `cargo:setup:github:plan`, to update an existing repository.
-- Keep the rules of an existing managed ruleset that `cargo:setup:github:apply` does not set, such as a merge queue with its parameters, instead of dropping them when replacing the ruleset, and show them in `cargo:setup:github:plan`. Without `--approvals`, an existing branch ruleset now keeps its required approvals rather than being reset to none; a new ruleset still requires none. Conditions, bypass actors, and the rules the task sets, including required status checks, are still replaced, so rerunning the task restores the administrator pull request bypass and the release tag `update` rule, added in v0.8.0, in rulesets saved by older versions or edited by hand; review the plan for these changes.
 
 <!-- bake-readme:releases:end -->
 

@@ -1,5 +1,11 @@
 # Releases
 
+## v0.12.0
+
+- Log release and publishing side effects, and add cargo:release:publish --dry. ([#77](https://github.com/base-rs/bake-cargo/pull/77))
+- Explain how to finish a release when GitHub refuses the tag for changed workflows. ([#76](https://github.com/base-rs/bake-cargo/pull/76))
+- Accept any `bake`, `bake-releases`, and `bake-license` from their current minimums, without upper bounds. ([#75](https://github.com/base-rs/bake-cargo/pull/75))
+
 ## v0.11.1
 
 - Install the Bake launcher from the `cargo-bake` package, pinned to 0.3.0, in generated workflows. ([#73](https://github.com/base-rs/bake-cargo/pull/73))

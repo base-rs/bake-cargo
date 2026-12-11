@@ -315,8 +315,12 @@ fn require_team_access(
     )))
 }
 
-const BRANCH_RULESET: &str = "Socketry Cargo checks";
-const TAG_RULESET: &str = "Socketry Cargo release tags";
+const BRANCH_RULESET: &str = "bake-cargo checks";
+const TAG_RULESET: &str = "bake-cargo release tags";
+/// The names the managed rulesets had before; a ruleset found by one of them
+/// is saved under the current name, which renames it.
+const FORMER_BRANCH_RULESETS: &[&str] = &["Socketry Cargo checks"];
+const FORMER_TAG_RULESETS: &[&str] = &["Socketry Cargo release tags"];
 
 /// A managed ruleset as it will be saved, and the ID of the existing ruleset it replaces.
 #[derive(Debug)]
@@ -343,8 +347,9 @@ pub(crate) fn plan_rulesets(
     checks: &[String],
 ) -> Result<PlannedRulesets> {
     let tag_prefix = crate::release_tag::tag_prefix(context)?;
-    let existing_branch = existing_ruleset(context, repository, BRANCH_RULESET)?;
-    let existing_tag = existing_ruleset(context, repository, TAG_RULESET)?;
+    let existing_branch =
+        existing_ruleset(context, repository, BRANCH_RULESET, FORMER_BRANCH_RULESETS)?;
+    let existing_tag = existing_ruleset(context, repository, TAG_RULESET, FORMER_TAG_RULESETS)?;
     let existing_branch_rules = existing_branch.as_ref().map(|(_, ruleset)| ruleset);
     let approvals = approvals
         .or_else(|| existing_approvals(existing_branch_rules))
@@ -814,11 +819,12 @@ fn verify_environment_reviewers(
     )))
 }
 
-/// Find the repository ruleset with a managed name, and read its rules, which GitHub's ruleset list leaves out.
+/// Find the repository ruleset with a managed name, or one of its former names, and read its rules, which GitHub's ruleset list leaves out.
 fn existing_ruleset(
     context: &Context,
     repository: &Repository,
     name: &str,
+    former_names: &[&str],
 ) -> Result<Option<(u64, JsonValue)>> {
     let path = format!("repos/{}/rulesets?per_page=100", repository.full_name());
     let existing = github_api(context, "GET", &path, None)?;
@@ -827,11 +833,16 @@ fn existing_ruleset(
         .ok_or_else(|| Error::new("GitHub returned an invalid rulesets response"))?;
     let matches: Vec<_> = rulesets
         .iter()
-        .filter(|ruleset| ruleset.get("name").and_then(JsonValue::as_str) == Some(name))
+        .filter(|ruleset| {
+            ruleset
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .is_some_and(|found| found == name || former_names.contains(&found))
+        })
         .collect();
     if matches.len() > 1 {
         return Err(Error::new(format!(
-            "multiple GitHub rulesets are named {name:?}"
+            "multiple GitHub rulesets are named {name:?} or one of its former names {former_names:?}; delete all but one"
         )));
     }
 
@@ -1507,9 +1518,14 @@ mod tests {
             name: "example".to_owned(),
         };
         assert!(
-            existing_ruleset(&project.context(), &repository, BRANCH_RULESET)
-                .unwrap()
-                .is_none()
+            existing_ruleset(
+                &project.context(),
+                &repository,
+                BRANCH_RULESET,
+                FORMER_BRANCH_RULESETS
+            )
+            .unwrap()
+            .is_none()
         );
         let created = PlannedRuleset {
             id: None,
@@ -1532,13 +1548,21 @@ mod tests {
             "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[{\"name\":\"Other\",\"id\":41},{\"name\":\"Socketry Cargo checks\",\"id\":42}]' ;;\n  'GET repos/socketry/example/rulesets/42') printf '%s' '{\"id\":42,\"rules\":[]}' ;;\n  'PUT repos/socketry/example/rulesets/42') cat >/dev/null; printf '%s' '{\"updated\":true}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
         );
         assert_eq!(
-            existing_ruleset(&existing.context(), &repository, BRANCH_RULESET).unwrap(),
+            existing_ruleset(
+                &existing.context(),
+                &repository,
+                BRANCH_RULESET,
+                FORMER_BRANCH_RULESETS
+            )
+            .unwrap(),
             Some((42, json!({"id": 42, "rules": []})))
         );
+        // Found by its former name, it is saved under the current one.
         let updated = PlannedRuleset {
             id: Some(42),
             payload: branch_ruleset("main", 1, &[]),
         };
+        assert_eq!(updated.payload["name"], BRANCH_RULESET);
         assert_eq!(
             save_ruleset(&existing.context(), &repository, &updated).unwrap(),
             json!({"updated": true})
@@ -1554,10 +1578,10 @@ mod tests {
         };
         for (response, expected) in [
             (
-                "[{\"name\":\"Socketry Cargo checks\",\"id\":42},{\"name\":\"Socketry Cargo checks\",\"id\":43}]",
+                "[{\"name\":\"bake-cargo checks\",\"id\":42},{\"name\":\"Socketry Cargo checks\",\"id\":43}]",
                 "multiple GitHub rulesets",
             ),
-            ("[{\"name\":\"Socketry Cargo checks\"}]", "no numeric ID"),
+            ("[{\"name\":\"bake-cargo checks\"}]", "no numeric ID"),
             ("{}", "invalid rulesets response"),
         ] {
             let project = Project::new();
@@ -1567,10 +1591,15 @@ mod tests {
                 &format!("#!/bin/sh\nprintf '%s' '{response}'\n"),
             );
             assert!(
-                existing_ruleset(&project.context(), &repository, BRANCH_RULESET)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(expected)
+                existing_ruleset(
+                    &project.context(),
+                    &repository,
+                    BRANCH_RULESET,
+                    FORMER_BRANCH_RULESETS
+                )
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
             );
         }
 
@@ -1581,10 +1610,15 @@ mod tests {
             "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[{\"name\":\"Socketry Cargo checks\",\"id\":42}]' ;;\n  *) echo ruleset read denied >&2; exit 1 ;;\nesac\n",
         );
         assert!(
-            existing_ruleset(&unreadable.context(), &repository, BRANCH_RULESET)
-                .unwrap_err()
-                .to_string()
-                .contains("ruleset read denied")
+            existing_ruleset(
+                &unreadable.context(),
+                &repository,
+                BRANCH_RULESET,
+                FORMER_BRANCH_RULESETS
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("ruleset read denied")
         );
     }
 
@@ -2091,6 +2125,9 @@ esac
         )
         .unwrap();
         assert_eq!(tag_body, tag_ruleset("v"));
+        // Both rulesets were found by their former names, and are renamed.
+        assert_eq!(branch_body["name"], "bake-cargo checks");
+        assert_eq!(tag_body["name"], "bake-cargo release tags");
     }
 
     #[test]
@@ -2211,7 +2248,7 @@ esac
     #[test]
     fn plans_ruleset_and_tag_protection_shapes() {
         let branch = branch_ruleset("main", 0, &["test".to_owned()]);
-        assert_eq!(branch["name"], "Socketry Cargo checks");
+        assert_eq!(branch["name"], "bake-cargo checks");
         assert_eq!(
             branch["rules"][0]["parameters"]["allowed_merge_methods"],
             json!(["squash"])

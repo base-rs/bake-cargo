@@ -1,5 +1,10 @@
 # Releases
 
+## v0.14.0
+
+- Mark the release tasks text, and require bake 0.29. ([#86](https://github.com/base-rs/bake-cargo/pull/86))
+- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#85](https://github.com/base-rs/bake-cargo/pull/85))
+
 ## v0.13.1
 
 - Name the managed rulesets after bake-cargo, and rename them from their former Socketry names. ([#83](https://github.com/base-rs/bake-cargo/pull/83))

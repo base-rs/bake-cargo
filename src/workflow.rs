@@ -138,7 +138,7 @@ pub fn pending_packages(context: &mut Context, version: String) -> Result<Value>
 /// With `--dry`, report what it would do without publishing, tagging, or
 /// changing the GitHub Release: the same report, marked `dry`, with the
 /// packages it would publish and no release URL.
-#[bake::task(name = "cargo:release:publish")]
+#[bake::task(name = "cargo:release:publish", text)]
 pub fn publish_release(
     context: &mut Context,
     version: String,

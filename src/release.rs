@@ -13,7 +13,7 @@ use std::fs;
 use crate::version_support::Component;
 
 /// Bump the patch version, commit it with the release trailer, validate it, and open the release pull request.
-#[bake::task(name = "cargo:release:patch")]
+#[bake::task(name = "cargo:release:patch", text)]
 pub fn patch(
     context: &mut Context,
     #[bake(default = "main")] branch: String,
@@ -22,7 +22,7 @@ pub fn patch(
 }
 
 /// Bump the minor version, commit it with the release trailer, validate it, and open the release pull request.
-#[bake::task(name = "cargo:release:minor")]
+#[bake::task(name = "cargo:release:minor", text)]
 pub fn minor(
     context: &mut Context,
     #[bake(default = "main")] branch: String,
@@ -31,7 +31,7 @@ pub fn minor(
 }
 
 /// Bump the major version, commit it with the release trailer, validate it, and open the release pull request.
-#[bake::task(name = "cargo:release:major")]
+#[bake::task(name = "cargo:release:major", text)]
 pub fn major(
     context: &mut Context,
     #[bake(default = "main")] branch: String,
@@ -40,7 +40,7 @@ pub fn major(
 }
 
 /// Set an explicit version, commit it with the release trailer, validate it, and open the release pull request. The current version is accepted for a first release that is not yet published or tagged.
-#[bake::task(name = "cargo:release:bump")]
+#[bake::task(name = "cargo:release:bump", text)]
 pub fn bump(
     context: &mut Context,
     #[bake(

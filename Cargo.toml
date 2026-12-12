@@ -24,7 +24,7 @@ name = "bake_cargo"
 
 [dependencies]
 base-markdown = "0.1.0"
-bake = ">=0.20"
+bake = ">=0.29"
 bake-releases = ">=0.3.10"
 bake-license = ">=0.2.5"
 serde = { version = "1.0", features = ["derive"] }

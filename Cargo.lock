@@ -25,9 +25,9 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "bake"
-version = "0.25.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd8ae755702de5acf0b5e98f3f38a49bae33dbb57e690a51fab5d042577d9d3"
+checksum = "4aa6de4a3f59a7915b80de95caed8710387e9fadae09a5e3460345994f75c1bf"
 dependencies = [
  "bake-macros",
  "base-console",
@@ -91,9 +91,9 @@ dependencies = [
 
 [[package]]
 name = "bake-macros"
-version = "0.25.0"
+version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba0aa1e4c8ec42d0502d00200c3573e73e08a8b1c74369bad29fcc426fea7db9"
+checksum = "4ee283388de1b4f99c1a80785954152dd3fa6d1662b1691ae380d5b6e0cd01cb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -258,7 +258,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -646,7 +646,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -809,7 +809,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

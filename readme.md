@@ -166,6 +166,12 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.14.1
+
+- Give every step of the generated release artifacts workflow a timeout, 5 minutes, or 30 for the build, so that a stalled step fails in minutes rather than at its job's timeout. ([#90](https://github.com/base-rs/bake-cargo/pull/90))
+- Give every step of the generated publishing workflow a timeout, 5 minutes, or 10 for the tests, so that a stalled step fails in minutes rather than at its job's timeout. ([#89](https://github.com/base-rs/bake-cargo/pull/89))
+- Update bake to 0.30. ([#88](https://github.com/base-rs/bake-cargo/pull/88))
+
 ### v0.14.0
 
 - Mark the release tasks text, and require bake 0.29. ([#86](https://github.com/base-rs/bake-cargo/pull/86))
@@ -174,11 +180,6 @@ See [releases.md](releases.md) for the full release history.
 ### v0.13.1
 
 - Name the managed rulesets after bake-cargo, and rename them from their former Socketry names. ([#83](https://github.com/base-rs/bake-cargo/pull/83))
-
-### v0.13.0
-
-- Give the release pull request and publication results readable text forms. ([#80](https://github.com/base-rs/bake-cargo/pull/80))
-- Run tasks with bake::main(), which reports errors through base-console. ([#79](https://github.com/base-rs/bake-cargo/pull/79))
 
 <!-- bake-readme:releases:end -->
 

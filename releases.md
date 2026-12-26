@@ -1,5 +1,11 @@
 # Releases
 
+## v0.14.1
+
+- Give every step of the generated release artifacts workflow a timeout, 5 minutes, or 30 for the build, so that a stalled step fails in minutes rather than at its job's timeout. ([#90](https://github.com/base-rs/bake-cargo/pull/90))
+- Give every step of the generated publishing workflow a timeout, 5 minutes, or 10 for the tests, so that a stalled step fails in minutes rather than at its job's timeout. ([#89](https://github.com/base-rs/bake-cargo/pull/89))
+- Update bake to 0.30. ([#88](https://github.com/base-rs/bake-cargo/pull/88))
+
 ## v0.14.0
 
 - Mark the release tasks text, and require bake 0.29. ([#86](https://github.com/base-rs/bake-cargo/pull/86))

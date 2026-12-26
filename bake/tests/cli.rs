@@ -23,6 +23,8 @@ fn executable_lists_standard_project_tasks() {
     );
     for task in [
         "cargo:release:detect",
+        "cargo:release:reconcile",
+        "cargo:release:artifacts:pending",
         "cargo:publish:pending",
         "cargo:release:publish",
         "cargo:release:patch",
@@ -202,6 +204,12 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
     assert!(
         !project
             .run(&["cargo:release:detect", "--base", "000000", "--sha", ""])
+            .status
+            .success()
+    );
+    assert!(
+        !project
+            .run(&["cargo:release:reconcile", "--sha", "", "--dry", "true"])
             .status
             .success()
     );

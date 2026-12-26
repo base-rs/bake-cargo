@@ -12,6 +12,7 @@ mod cargo_support;
 mod crates_io;
 mod github;
 mod lockfiles;
+pub mod reconcile;
 mod release;
 mod release_tag;
 

@@ -8,6 +8,8 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::process::Output;
 
+use crate::reconcile::first_parent_history;
+use crate::releases::github::existing_release;
 use crate::version_support::Version;
 use crate::workflow::{append_github_output, previous_versions, release_trailer};
 
@@ -106,7 +108,76 @@ pub fn detect(
         (false, true) => (tag, None),
         _ => return Err(Error::new("pass exactly one of --tag or --sha")),
     };
+    let (tag, version, sha) = checked_release(context, &branch, tag, pushed)?;
 
+    outputs(Some((&tag, &version, &sha)))
+}
+
+/// Find the releases on the branch whose GitHub Release has no artifacts yet, oldest first.
+///
+/// Walks the first-parent history of `--sha`, a pushed commit, back over the release commits with their own tag, newest first, and stops at the first release with any assets, whose commit has no `scripts/release-artifacts/build`, or whose tag has an earlier tag prefix, so releases made before the project built artifacts are left alone. A tag with no GitHub Release yet is passed over. Pass `--tag` instead to choose one existing release. Each release is checked as `cargo:release:artifacts:detect` checks it. Run this from a checkout of the release branch with its full history and tags, with `gh` able to read the repository's releases. Writes the `releases` GitHub output, a JSON list of each release's `tag`, `version`, and `sha`.
+#[bake::task(name = "cargo:release:artifacts:pending")]
+pub fn pending(
+    context: &mut Context,
+    #[bake(default = "main")] branch: String,
+    #[bake(default = "")] tag: String,
+    #[bake(default = "")] sha: String,
+) -> Result<Value> {
+    crate::github::validate_branch(&branch)?;
+    let tags = match (tag.is_empty(), sha.is_empty()) {
+        (true, false) => {
+            validate_commit_id(&sha)?;
+            lacking_artifacts(context, &sha)?
+        }
+        (false, true) => vec![tag],
+        _ => return Err(Error::new("pass exactly one of --tag or --sha")),
+    };
+    let mut releases = Vec::new();
+    for tag in tags {
+        let (tag, version, sha) = checked_release(context, &branch, tag, None)?;
+        releases.push(json!({"tag": tag, "version": version, "sha": sha}));
+    }
+    let releases = Value::Array(releases);
+    append_github_output("releases", &releases.to_string())?;
+    Ok(releases)
+}
+
+/// The release tags in the first-parent history of `sha` whose releases lack artifacts, oldest first, as `cargo:release:artifacts:pending` describes.
+fn lacking_artifacts(context: &Context, sha: &str) -> Result<Vec<String>> {
+    let mut lacking = Vec::new();
+    for commit in first_parent_history(context, sha)? {
+        let [tag] = commit.trailers.as_slice() else {
+            continue;
+        };
+        if !commit.tags.contains(tag) {
+            continue;
+        }
+        // A release under an earlier tag prefix predates these artifacts too.
+        if tag_version(context, tag).is_err() {
+            break;
+        }
+        let Some(release) = existing_release(context, tag)? else {
+            continue;
+        };
+        let script = format!("{}:scripts/release-artifacts/build", commit.sha);
+        let builds =
+            git(context, &["cat-file", "-e", &script]).is_ok_and(|output| output.status.success());
+        if !release.assets.is_empty() || !builds {
+            break;
+        }
+        lacking.push(tag.clone());
+    }
+    lacking.reverse();
+    Ok(lacking)
+}
+
+/// Check that `tag` names a release commit on the branch, and that `pushed`, when given, is that commit.
+fn checked_release(
+    context: &Context,
+    branch: &str,
+    tag: String,
+    pushed: Option<String>,
+) -> Result<(String, String, String)> {
     let version = tag_version(context, &tag)?;
     let tagged = tagged_commit(context, &tag)?
         .ok_or_else(|| Error::new(format!("release tag {tag} does not exist")))?;
@@ -123,7 +194,7 @@ pub fn detect(
             "commit {sha} is not the release commit for {tag}: its message must end with a 'Release: {tag}' trailer"
         )));
     }
-    require_on_branch(context, &sha, &branch)?;
+    require_on_branch(context, &sha, branch)?;
     let released = previous_versions(context, &sha)?;
     if released.as_deref() != Some(version.as_str()) {
         return Err(Error::new(format!(
@@ -132,7 +203,7 @@ pub fn detect(
         )));
     }
 
-    outputs(Some((&tag, &version, &sha)))
+    Ok((tag, version, sha))
 }
 
 fn outputs(release: Option<(&str, &str, &str)>) -> Result<Value> {
@@ -221,7 +292,7 @@ fn require_on_branch(context: &Context, sha: &str, branch: &str) -> Result<()> {
     })
 }
 
-fn git(context: &Context, arguments: &[&str]) -> Result<Output> {
+pub(crate) fn git(context: &Context, arguments: &[&str]) -> Result<Output> {
     context
         .command("git")
         .args(arguments)
@@ -325,8 +396,16 @@ mod tests {
         ));
         // Only the sign step names secrets.
         assert_eq!(workflow.matches("${{ secrets.").count(), 2);
-        assert!(workflow.contains("cargo bake --locked cargo:release:artifacts:detect"));
-        assert!(workflow.contains("ref: ${{ needs.detect.outputs.sha }}"));
+        assert!(workflow.contains("cargo bake --locked cargo:release:artifacts:pending"));
+        assert!(!workflow.contains("git show"));
+        assert_eq!(workflow.matches("ref: ${{ matrix.sha }}").count(), 2);
+        assert_eq!(
+            workflow
+                .matches("include: ${{ fromJSON(needs.detect.outputs.releases) }}")
+                .count(),
+            3
+        );
+        assert_eq!(workflow.matches("      max-parallel: 1\n").count(), 3);
         assert!(
             workflow.contains("if: always()\n        run: rm -rf \"$RUNNER_TEMP/release-secrets\"")
         );
@@ -351,7 +430,7 @@ mod tests {
         let workflow = release_artifacts_workflow("main", "release", &["KEY".to_owned()]).unwrap();
         let steps = workflow_steps(&workflow);
 
-        assert_eq!(steps.len(), 19);
+        assert_eq!(steps.len(), 18);
         for (step, next) in steps {
             let expected = if step == "      - name: Build the release artifacts" {
                 "        timeout-minutes: 30"
@@ -542,5 +621,191 @@ mod tests {
 
         environment.set("PATH", not_repository.root().as_os_str());
         assert!(error(&not_repository, "main", "v1.2.3", "").contains("could not run git"));
+    }
+
+    mod pending {
+        use super::super::pending;
+        use crate::reconcile::tests::{change, commit, git, release, released, repository};
+        use crate::test_support::{Environment, Project};
+        use bake::Result;
+        use serde_json::{Value, json};
+        use std::fs;
+
+        fn run(project: &Project, tag: &str, sha: &str) -> Result<Value> {
+            pending(
+                &mut project.context(),
+                "main".to_owned(),
+                tag.to_owned(),
+                sha.to_owned(),
+            )
+        }
+
+        /// Push `main` and fetch it back, as the workflow's checkout of the branch has it.
+        fn push(project: &Project) -> String {
+            git(project, &["push", "--quiet", "origin", "main"]);
+            git(project, &["fetch", "--quiet", "origin"]);
+            git(project, &["rev-parse", "main"])
+        }
+
+        fn entry(tag: &str, sha: &str) -> Value {
+            json!({"tag": tag, "version": tag.trim_start_matches('v'), "sha": sha})
+        }
+
+        #[test]
+        fn selects_the_releases_after_the_newest_with_artifacts_oldest_first() {
+            let mut environment = Environment::new();
+            let project = repository(&mut environment);
+            project.write("scripts/release-artifacts/build", "#!/bin/sh\n");
+            let first = release(&project, "0.1.0");
+            released(&project, "0.1.0", &first, "{}");
+            let second = release(&project, "0.2.0");
+            released(&project, "0.2.0", &second, "");
+            change(&project, "a");
+            // Tagged, but its GitHub Release does not exist yet.
+            let third = release(&project, "0.3.0");
+            released(&project, "0.3.0", &third, "");
+            fs::remove_file(project.root().join("gh/v0.3.0")).unwrap();
+            let fourth = release(&project, "0.4.0");
+            released(&project, "0.4.0", &fourth, "");
+            let tip = change(&project, "b");
+            push(&project);
+            let output = project.root().join("github-output");
+            environment.set("GITHUB_OUTPUT", &output);
+
+            let releases = run(&project, "", &tip).unwrap();
+            assert_eq!(
+                releases,
+                json!([entry("v0.2.0", &second), entry("v0.4.0", &fourth)])
+            );
+            assert_eq!(
+                fs::read_to_string(&output).unwrap(),
+                format!("releases={releases}\n")
+            );
+
+            // Attaching the newest one's artifacts leaves nothing older to build.
+            project.write("gh/v0.4.0", "{}");
+            assert_eq!(run(&project, "", &tip).unwrap(), json!([]));
+            // A chosen tag is checked and built even with its artifacts.
+            assert_eq!(
+                run(&project, "v0.1.0", "").unwrap(),
+                json!([entry("v0.1.0", &first)])
+            );
+        }
+
+        #[test]
+        fn leaves_releases_from_before_the_project_built_artifacts_alone() {
+            let mut environment = Environment::new();
+            let project = repository(&mut environment);
+            let old = release(&project, "0.1.0");
+            released(&project, "0.1.0", &old, "");
+            project.write("scripts/release-artifacts/build", "#!/bin/sh\n");
+            let new = release(&project, "0.2.0");
+            released(&project, "0.2.0", &new, "");
+            let tip = push(&project);
+            environment.remove("GITHUB_OUTPUT");
+
+            assert_eq!(
+                run(&project, "", &tip).unwrap(),
+                json!([entry("v0.2.0", &new)])
+            );
+            let none = repository(&mut environment);
+            let tip = push(&none);
+            assert_eq!(run(&none, "", &tip).unwrap(), json!([]));
+
+            // A release under an earlier tag prefix predates the artifacts too.
+            let renamed = repository(&mut environment);
+            renamed.write("scripts/release-artifacts/build", "#!/bin/sh\n");
+            let old = release(&renamed, "0.1.0");
+            released(&renamed, "0.1.0", &old, "");
+            renamed.write(
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[package.metadata.bake.release]\ntag-prefix = \"fixture-v\"\n",
+            );
+            commit(&renamed, "Change the tag prefix.");
+            let tip = push(&renamed);
+            assert_eq!(run(&renamed, "", &tip).unwrap(), json!([]));
+        }
+
+        #[test]
+        fn reports_invalid_arguments_and_github_and_git_failures() {
+            let mut environment = Environment::new();
+            let project = repository(&mut environment);
+            project.write("scripts/release-artifacts/build", "#!/bin/sh\n");
+            let first = release(&project, "0.1.0");
+            released(&project, "0.1.0", &first, "");
+            change(&project, "a");
+            let tip = push(&project);
+            environment.remove("GITHUB_OUTPUT");
+            let error = |tag: &str, sha: &str| run(&project, tag, sha).unwrap_err().to_string();
+
+            assert_eq!(error("", ""), "pass exactly one of --tag or --sha");
+            assert_eq!(error("v0.1.0", &tip), "pass exactly one of --tag or --sha");
+            // A chosen tag is checked as cargo:release:artifacts:detect checks it.
+            assert!(run(&project, "v9.9.9", "").is_err());
+            assert!(
+                pending(
+                    &mut project.context(),
+                    "a/b".to_owned(),
+                    String::new(),
+                    tip.clone()
+                )
+                .is_err()
+            );
+            assert!(
+                error("", &"0".repeat(40)).starts_with("git log failed: "),
+                "{}",
+                error("", &"0".repeat(40))
+            );
+            environment.set("GITHUB_OUTPUT", project.root());
+            assert!(run(&project, "", &tip).is_err());
+            environment.remove("GITHUB_OUTPUT");
+            assert!(
+                error("", "main").contains("commit"),
+                "{}",
+                error("", "main")
+            );
+
+            project.write("gh/v0.1.0", "not json");
+            assert!(
+                error("", &tip).starts_with("could not parse GitHub release: "),
+                "{}",
+                error("", &tip)
+            );
+            project.write("gh/fail-view", "");
+            assert_eq!(
+                error("", &tip),
+                "could not inspect GitHub release \"v0.1.0\": fake gh failure"
+            );
+            fs::remove_file(project.root().join("gh/fail-view")).unwrap();
+            project.write("gh/v0.1.0", "");
+
+            // A tag on a commit that does not request it is not a release.
+            git(&project, &["tag", "-d", "v0.1.0"]);
+            git(&project, &["tag", "v0.1.0", &tip]);
+            assert_eq!(run(&project, "", &tip).unwrap(), json!([]));
+            // Without gh.
+            let git_only = project.root().join("git-only");
+            fs::create_dir(&git_only).unwrap();
+            let real_git = std::env::split_paths(&environment.original("PATH").unwrap())
+                .map(|directory| directory.join("git"))
+                .find(|candidate| candidate.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(real_git, git_only.join("git")).unwrap();
+            environment.set("PATH", &git_only);
+            git(&project, &["tag", "-f", "v0.1.0", &first]);
+            assert!(
+                run(&project, "", &tip)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No such file or directory"),
+            );
+            environment.set("PATH", "");
+            assert!(
+                run(&project, "", &tip)
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("could not run git: "),
+            );
+        }
     }
 }

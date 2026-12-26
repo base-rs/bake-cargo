@@ -542,9 +542,12 @@ reviewers = ["Team:123"]
 
         assert!(workflow.contains("cargo test --workspace --locked"));
         assert!(workflow.contains("id: detect"));
-        assert!(workflow.contains("github.event.pull_request.head.sha || github.sha"));
-        assert!(workflow.contains("BAKE_SHA: ${{ github.sha }}"));
-        assert!(workflow.contains("github.event.pull_request.base.sha || github.event.before"));
+        assert!(workflow.contains("  merge_group:\n    types: [checks_requested]\n"));
+        assert!(workflow.contains(
+            "BAKE_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
+        ));
+        assert!(workflow.contains("if: github.event_name != 'push'\n"));
+        assert!(!workflow.contains("github.event.before"));
         assert!(workflow.contains(&format!(
             "cargo install cargo-bake --version {} --locked",
             crate::BAKE_LAUNCHER_VERSION
@@ -557,16 +560,39 @@ reviewers = ["Team:123"]
         assert!(workflow.contains("environment: crates-io"));
         assert!(workflow.contains("contents: write"));
         assert!(workflow.contains("Find workspace packages that need publishing"));
-        assert!(workflow.contains("cargo bake --locked cargo:publish:pending"));
-        assert!(workflow.contains("Publish workspace and create GitHub Release"));
-        assert!(workflow.contains("cargo bake --locked cargo:release:publish"));
+        assert!(workflow.contains(
+            "cargo bake --locked cargo:release:reconcile --sha \"$GITHUB_SHA\" --dry true\n"
+        ));
+        assert!(workflow.contains("pending: ${{ steps.releases.outputs.pending }}"));
+        assert!(
+            workflow.contains(
+                "if: github.event_name == 'push' && needs.check.outputs.pending == 'true'"
+            )
+        );
+        // The publish job releases up to the pushed commit, whose checks passed.
+        assert!(!workflow.contains("ref: main"));
+        assert_eq!(
+            workflow
+                .matches(
+                    "cargo bake --locked cargo:release:reconcile --sha \"$GITHUB_SHA\" --dry true\n"
+                )
+                .count(),
+            2
+        );
+        assert!(
+            workflow
+                .contains("cargo bake --locked cargo:release:reconcile --sha \"$GITHUB_SHA\"\n")
+        );
+        assert!(workflow.contains("    concurrency: release-${{ github.ref }}\n"));
+        assert!(!workflow.contains("cargo:publish:pending"));
+        assert!(!workflow.contains("cargo:release:publish"));
         assert!(workflow.contains("GH_TOKEN: ${{ github.token }}"));
         assert!(!workflow.contains("BAKE_RELEASE_NOTES"));
         assert!(!workflow.contains("python3 - <<'PY'"));
         assert!(!workflow.contains("tags:\n      - \"v*\""));
         assert!(workflow.contains("if: steps.packages.outputs.has_packages == 'true'"));
         assert!(workflow.contains(
-            "BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}"
+            "BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}"
         ));
         assert!(!workflow.contains("__BRANCH__"));
         assert!(workflow.contains("      - main\n"));
@@ -577,9 +603,14 @@ reviewers = ["Team:123"]
         let workflow = publish_workflow(&[package("first", "1.2.3")], "main").unwrap();
         let steps = workflow_steps(&workflow);
 
-        assert_eq!(steps.len(), 14);
+        assert_eq!(steps.len(), 15);
         for (step, next) in steps {
-            let expected = if step == "      - name: Run tests" {
+            let expected = if [
+                "      - name: Run tests",
+                "      - name: Publish the releases and create their GitHub Releases",
+            ]
+            .contains(&step)
+            {
                 "        timeout-minutes: 10"
             } else {
                 "        timeout-minutes: 5"

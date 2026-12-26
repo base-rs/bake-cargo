@@ -19,8 +19,23 @@ pub fn detect_release(context: &mut Context, base: String, sha: String) -> Resul
         return Err(Error::new("release commit must be a nonempty Git revision"));
     }
 
-    let Some(tag) = release_trailer(context, &sha)? else {
-        return append_release_outputs(false, "", append_github_output);
+    match validate_release(context, &base, &sha, true)? {
+        Some(version) => append_release_outputs(true, &version, append_github_output),
+        None => append_release_outputs(false, "", append_github_output),
+    }
+}
+
+/// The version that the `Release:` trailer of `sha` requests, after checking it against the checked-out tree, or `None` without a trailer.
+///
+/// With `verify_notes`, the release's section of `releases.md` must also be the one generated from the target branch's history. That depends on which release tags exist, so it is checked before merging, not when an earlier release in the same run has since been tagged.
+pub(crate) fn validate_release(
+    context: &mut Context,
+    base: &str,
+    sha: &str,
+    verify_notes: bool,
+) -> Result<Option<String>> {
+    let Some(tag) = release_trailer(context, sha)? else {
+        return Ok(None);
     };
     let current = workspace_version(context)?;
     let version = current.to_string();
@@ -30,7 +45,7 @@ pub fn detect_release(context: &mut Context, base: String, sha: String) -> Resul
             "Release trailer must be 'Release: {expected_tag}' to match the workspace version; found {tag:?}"
         )));
     }
-    if let Some(previous) = previous_versions(context, &base)? {
+    if let Some(previous) = previous_versions(context, base)? {
         let previous = Version::parse(&previous)?;
         if current < previous {
             return Err(Error::new(format!(
@@ -63,18 +78,20 @@ pub fn detect_release(context: &mut Context, base: String, sha: String) -> Resul
     // The committed notes must be those generated from the history of the
     // checked-out candidate's first parent, the target branch, which catches
     // hand edits and changes merged after the release was prepared.
-    bake_releases::verify(
-        context,
-        tag,
-        "HEAD".to_owned(),
-        PathBuf::from("releases.md"),
-        None,
-        Vec::new(),
-        Vec::new(),
-        None,
-    )?;
+    if verify_notes {
+        bake_releases::verify(
+            context,
+            tag,
+            "HEAD".to_owned(),
+            PathBuf::from("releases.md"),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?;
+    }
 
-    append_release_outputs(true, &version, append_github_output)
+    Ok(Some(version))
 }
 
 pub(crate) fn release_trailer(context: &Context, sha: &str) -> Result<Option<String>> {
@@ -462,7 +479,7 @@ fn push_arguments(
     arguments
 }
 
-fn run_git(context: &Context, arguments: &[String]) -> Result<()> {
+pub(crate) fn run_git(context: &Context, arguments: &[String]) -> Result<()> {
     run_git_as(context, arguments, &arguments.join(" "))
 }
 

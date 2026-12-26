@@ -12,20 +12,22 @@ on:
   pull_request:
     branches:
       - main
+  # Only a merge queue sends this event, so it does nothing in a repository without one.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
 # Each step has a timeout, 5 minutes, or 10 for the tests, which take longer as a project grows,
-# so that a step that stalls, such as an install or a download, fails in minutes rather than at its
+# and for publishing, which builds each release it publishes, so that a step that stalls, such as an install or a download, fails in minutes rather than at its
 # job's timeout, and a re-run handles a transient failure.
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      release: ${{ steps.detect.outputs.release }}
-      version: ${{ steps.detect.outputs.version }}
+      pending: ${{ steps.releases.outputs.pending }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 5
@@ -39,17 +41,28 @@ jobs:
       - name: Install Bake launcher
         timeout-minutes: 5
         run: cargo install cargo-bake --version 0.3.0 --locked
+      # A pull request or merge queue entry checks the release its head requests, if any.
       - name: Detect an explicit release request
         timeout-minutes: 5
         id: detect
+        if: github.event_name != 'push'
         env:
-          BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          BAKE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BAKE_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: cargo bake --locked cargo:release:detect --base "$BAKE_BEFORE" --sha "$BAKE_SHA"
       - name: Validate release candidate
         timeout-minutes: 5
         if: steps.detect.outputs.release == 'true'
         run: cargo bake --locked cargo:release
+      # A push looks for release commits that are not released yet, however many pushes ago they
+      # were merged, so a release waiting for approval is published by any later push.
+      - name: Find unreleased release commits
+        timeout-minutes: 5
+        id: releases
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo bake --locked cargo:release:reconcile --sha "$GITHUB_SHA" --dry true
       - name: Check formatting
         timeout-minutes: 5
         run: cargo fmt --all -- --check
@@ -61,9 +74,14 @@ jobs:
         if: github.event_name == 'push'
         run: cargo test --workspace --locked
 
+  # Releases each release commit up to the pushed commit, whose checks passed, from its own commit,
+  # whose tree its pull request and merge queue runs checked here and tested in test.yml, so the
+  # formatting, Clippy, and test checks are not repeated for it. One publish job runs at a time and is never cancelled. A job
+  # waiting for approval holds the group, and of the runs queued behind it GitHub keeps the newest,
+  # which publishes whatever the approved run left.
   publish:
     needs: check
-    if: github.event_name == 'push' && needs.check.outputs.release == 'true'
+    if: github.event_name == 'push' && needs.check.outputs.pending == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: crates-io
@@ -86,17 +104,15 @@ jobs:
         timeout-minutes: 5
         id: packages
         env:
-          BAKE_VERSION: ${{ needs.check.outputs.version }}
-        run: cargo bake --locked cargo:publish:pending --version "$BAKE_VERSION"
+          GH_TOKEN: ${{ github.token }}
+        run: cargo bake --locked cargo:release:reconcile --sha "$GITHUB_SHA" --dry true
       - uses: rust-lang/crates-io-auth-action@v1
         timeout-minutes: 5
         id: auth
         if: steps.packages.outputs.has_packages == 'true'
-      - name: Publish workspace and create GitHub Release
-        timeout-minutes: 5
+      - name: Publish the releases and create their GitHub Releases
+        timeout-minutes: 10
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           GH_TOKEN: ${{ github.token }}
-          BAKE_VERSION: ${{ needs.check.outputs.version }}
-          BAKE_SHA: ${{ github.sha }}
-        run: cargo bake --locked cargo:release:publish --version "$BAKE_VERSION" --sha "$BAKE_SHA"
+        run: cargo bake --locked cargo:release:reconcile --sha "$GITHUB_SHA"

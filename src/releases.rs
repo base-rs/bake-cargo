@@ -14,12 +14,14 @@ pub mod github {
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "camelCase")]
-    struct Release {
+    pub(crate) struct Release {
         tag_name: String,
         name: Option<String>,
         body: Option<String>,
         is_draft: bool,
         url: String,
+        #[serde(default)]
+        pub(crate) assets: Vec<serde_json::Value>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -50,7 +52,7 @@ pub mod github {
         }
     }
 
-    fn existing_release(context: &Context, tag: &str) -> Result<Option<Release>> {
+    pub(crate) fn existing_release(context: &Context, tag: &str) -> Result<Option<Release>> {
         let output = context
             .command("gh")
             .args([
@@ -58,7 +60,7 @@ pub mod github {
                 "view",
                 tag,
                 "--json",
-                "tagName,name,body,isDraft,url",
+                "tagName,name,body,isDraft,url,assets",
             ])
             .output()?;
 
@@ -239,6 +241,7 @@ pub mod github {
                 body: Some("\nRelease notes.\n\n".to_owned()),
                 is_draft: false,
                 url: "https://github.com/socketry/example/releases/tag/v1.2.3".to_owned(),
+                assets: Vec::new(),
             }
         }
 

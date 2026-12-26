@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+# One run at a time, so two runs never build and attach the same release; GitHub keeps the
+# newest of the runs waiting.
+concurrency: release-artifacts-${{ github.ref }}
+
 defaults:
   run:
     shell: bash
@@ -47,10 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
-      release: ${{ steps.detect.outputs.release }}
-      tag: ${{ steps.detect.outputs.tag }}
-      version: ${{ steps.detect.outputs.version }}
-      sha: ${{ steps.detect.outputs.sha }}
+      releases: ${{ steps.detect.outputs.releases }}
     steps:
       # The checks run from __BRANCH__, never from the commit being checked.
       - uses: actions/checkout@v7
@@ -59,50 +60,42 @@ jobs:
           ref: __BRANCH__
           fetch-depth: 0
           persist-credentials: false
-      - name: Look for a release trailer
-        timeout-minutes: 5
-        id: trailer
-        env:
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          # Skip building Bake for pushes that request no release. The detect task validates the trailer fully.
-          present=true
-          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
-            trailer=$(git show --no-patch --format='format:%(trailers:key=Release,valueonly)' --end-of-options "$RELEASE_SHA^{commit}" --)
-            if [[ -z "$trailer" ]]; then present=false; fi
-          fi
-          echo "present=$present" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         timeout-minutes: 5
-        if: steps.trailer.outputs.present == 'true'
       - name: Install Bake launcher
         timeout-minutes: 5
-        if: steps.trailer.outputs.present == 'true'
         run: cargo install cargo-bake --version __BAKE_VERSION__ --locked
-      - name: Find the release commit
+      # Each push looks again, so a release whose artifacts failed is retried, oldest first.
+      - name: Find the releases that lack their artifacts
         timeout-minutes: 5
         id: detect
-        if: steps.trailer.outputs.present == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           BAKE_TAG: ${{ inputs.tag }}
           BAKE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: cargo bake --locked cargo:release:artifacts:detect --branch __BRANCH__ --tag "$BAKE_TAG" --sha "$BAKE_SHA"
+        run: cargo bake --locked cargo:release:artifacts:pending --branch __BRANCH__ --tag "$BAKE_TAG" --sha "$BAKE_SHA"
 
-  # Build from the released commit, with no secrets and a read-only token.
+  # Build from each released commit, with no secrets and a read-only token.
   build:
     needs: detect
-    if: needs.detect.outputs.release == 'true'
+    if: needs.detect.outputs.releases != '[]'
+    # One release at a time, oldest first; a release that fails does not stop the others.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.releases) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      RELEASE_TAG: ${{ needs.detect.outputs.tag }}
-      RELEASE_VERSION: ${{ needs.detect.outputs.version }}
-      RELEASE_SHA: ${{ needs.detect.outputs.sha }}
+      RELEASE_TAG: ${{ matrix.tag }}
+      RELEASE_VERSION: ${{ matrix.version }}
+      RELEASE_SHA: ${{ matrix.sha }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          ref: ${{ needs.detect.outputs.sha }}
+          ref: ${{ matrix.sha }}
           persist-credentials: false
       - name: Check the released commit
         timeout-minutes: 5
@@ -120,7 +113,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         timeout-minutes: 5
         with:
-          name: release-artifacts-unsigned
+          name: release-artifacts-unsigned-${{ matrix.tag }}
           path: ${{ runner.temp }}/release-artifacts/
           if-no-files-found: error
           retention-days: 1
@@ -129,19 +122,26 @@ jobs:
   # dependencies never share a machine with the signing secrets.
   sign:
     needs: [detect, build]
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    # One release at a time, oldest first; a release that fails does not stop the others.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.releases) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: __ENVIRONMENT__
-    concurrency: release-artifacts-${{ needs.detect.outputs.tag }}
+    concurrency: release-artifacts-${{ matrix.tag }}
     env:
-      RELEASE_TAG: ${{ needs.detect.outputs.tag }}
-      RELEASE_VERSION: ${{ needs.detect.outputs.version }}
-      RELEASE_SHA: ${{ needs.detect.outputs.sha }}
+      RELEASE_TAG: ${{ matrix.tag }}
+      RELEASE_VERSION: ${{ matrix.version }}
+      RELEASE_SHA: ${{ matrix.sha }}
     steps:
       - uses: actions/checkout@v7
         timeout-minutes: 5
         with:
-          ref: ${{ needs.detect.outputs.sha }}
+          ref: ${{ matrix.sha }}
           persist-credentials: false
       - name: Check the released commit
         timeout-minutes: 5
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/download-artifact@v8
         timeout-minutes: 5
         with:
-          name: release-artifacts-unsigned
+          name: release-artifacts-unsigned-${{ matrix.tag }}
           path: ${{ runner.temp }}/release-artifacts
       # Only this step sees the secrets, as 0600 files in $RELEASE_SECRETS.
       - name: Sign the release artifacts
@@ -181,7 +181,7 @@ __SECRETS_ENV__        run: |
       - uses: actions/upload-artifact@v7
         timeout-minutes: 5
         with:
-          name: release-artifacts
+          name: release-artifacts-${{ matrix.tag }}
           path: ${{ runner.temp }}/release-artifacts/
           if-no-files-found: error
           retention-days: 1
@@ -189,20 +189,27 @@ __SECRETS_ENV__        run: |
   # Attach the verified files without running any project code.
   attach:
     needs: [detect, sign]
+    if: ${{ !cancelled() && needs.sign.result != 'skipped' }}
+    # One release at a time, oldest first; a release that fails does not stop the others.
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.releases) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ needs.detect.outputs.tag }}
-      RELEASE_SHA: ${{ needs.detect.outputs.sha }}
+      RELEASE_TAG: ${{ matrix.tag }}
+      RELEASE_SHA: ${{ matrix.sha }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v8
         timeout-minutes: 5
         with:
-          name: release-artifacts
+          name: release-artifacts-${{ matrix.tag }}
           path: ${{ runner.temp }}/release-artifacts
       - name: Attach the artifacts to the GitHub Release
         timeout-minutes: 5

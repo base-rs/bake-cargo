@@ -219,6 +219,24 @@ pub fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+/// Each item of a generated workflow's `steps:` lists, whatever its first key, with the line after
+/// it, where a step's timeout belongs.
+pub fn workflow_steps(workflow: &str) -> Vec<(&str, &str)> {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let mut steps = Vec::new();
+    let mut in_steps = false;
+    for (index, line) in lines.iter().enumerate() {
+        if *line == "    steps:" {
+            in_steps = true;
+        } else if !line.is_empty() && !line.starts_with("      ") {
+            in_steps = false;
+        } else if in_steps && line.starts_with("      - ") {
+            steps.push((*line, lines.get(index + 1).copied().unwrap_or_default()));
+        }
+    }
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

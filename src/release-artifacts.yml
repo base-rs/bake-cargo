@@ -30,6 +30,9 @@ defaults:
   run:
     shell: bash
 
+# Each step has a timeout, so that a step that stalls fails in minutes rather than at its job's
+# timeout, and a re-run handles a transient failure: 5 minutes, or 30 for the build, which runs
+# the project's build script from scratch.
 jobs:
   detect:
     # A successful publish run for a push to __BRANCH__ in this repository, or
@@ -51,11 +54,13 @@ jobs:
     steps:
       # The checks run from __BRANCH__, never from the commit being checked.
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: __BRANCH__
           fetch-depth: 0
           persist-credentials: false
       - name: Look for a release trailer
+        timeout-minutes: 5
         id: trailer
         env:
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -68,11 +73,14 @@ jobs:
           fi
           echo "present=$present" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
         if: steps.trailer.outputs.present == 'true'
       - name: Install Bake launcher
+        timeout-minutes: 5
         if: steps.trailer.outputs.present == 'true'
         run: cargo install cargo-bake --version __BAKE_VERSION__ --locked
       - name: Find the release commit
+        timeout-minutes: 5
         id: detect
         if: steps.trailer.outputs.present == 'true'
         env:
@@ -92,18 +100,25 @@ jobs:
       RELEASE_SHA: ${{ needs.detect.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ needs.detect.outputs.sha }}
           persist-credentials: false
       - name: Check the released commit
+        timeout-minutes: 5
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
+      # The project's own build, from scratch with no cache, such as a release build of an
+      # application, can take many minutes.
       - name: Build the release artifacts
+        timeout-minutes: 30
         run: |
           export RELEASE_ARTIFACTS="$RUNNER_TEMP/release-artifacts"
           mkdir "$RELEASE_ARTIFACTS"
           scripts/release-artifacts/build
       - uses: actions/upload-artifact@v7
+        timeout-minutes: 5
         with:
           name: release-artifacts-unsigned
           path: ${{ runner.temp }}/release-artifacts/
@@ -124,17 +139,21 @@ jobs:
       RELEASE_SHA: ${{ needs.detect.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
+        timeout-minutes: 5
         with:
           ref: ${{ needs.detect.outputs.sha }}
           persist-credentials: false
       - name: Check the released commit
+        timeout-minutes: 5
         run: test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
       - uses: actions/download-artifact@v8
+        timeout-minutes: 5
         with:
           name: release-artifacts-unsigned
           path: ${{ runner.temp }}/release-artifacts
       # Only this step sees the secrets, as 0600 files in $RELEASE_SECRETS.
       - name: Sign the release artifacts
+        timeout-minutes: 5
 __SECRETS_ENV__        run: |
           export RELEASE_ARTIFACTS="$RUNNER_TEMP/release-artifacts"
           export RELEASE_SECRETS="$RUNNER_TEMP/release-secrets"
@@ -151,13 +170,16 @@ __SECRETS_ENV__        run: |
           done
           scripts/release-artifacts/sign
       - name: Remove the signing secrets
+        timeout-minutes: 5
         if: always()
         run: rm -rf "$RUNNER_TEMP/release-secrets"
       - name: Verify the release artifacts
+        timeout-minutes: 5
         run: |
           export RELEASE_ARTIFACTS="$RUNNER_TEMP/release-artifacts"
           scripts/release-artifacts/verify
       - uses: actions/upload-artifact@v7
+        timeout-minutes: 5
         with:
           name: release-artifacts
           path: ${{ runner.temp }}/release-artifacts/
@@ -178,10 +200,12 @@ __SECRETS_ENV__        run: |
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v8
+        timeout-minutes: 5
         with:
           name: release-artifacts
           path: ${{ runner.temp }}/release-artifacts
       - name: Attach the artifacts to the GitHub Release
+        timeout-minutes: 5
         run: |
           # The release tag ruleset stops the tag moving; check that it still names the built commit anyway.
           reference=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.type + " " + .object.sha')

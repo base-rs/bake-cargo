@@ -232,7 +232,7 @@ fn git(context: &Context, arguments: &[&str]) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Environment, Project};
+    use crate::test_support::{Environment, Project, workflow_steps};
     use std::fs;
     use std::process::Command;
 
@@ -339,9 +339,27 @@ mod tests {
         let plain = release_artifacts_workflow("trunk", "release-artifacts", &[]).unwrap();
         assert!(!plain.contains("__"));
         assert!(!plain.contains("${{ secrets."));
-        assert!(plain.contains("      - name: Sign the release artifacts\n        run: |\n"));
+        assert!(plain.contains(
+            "      - name: Sign the release artifacts\n        timeout-minutes: 5\n        run: |\n"
+        ));
         assert!(plain.contains("    branches: [trunk]\n"));
         assert!(plain.contains("    environment: release-artifacts\n"));
+    }
+
+    #[test]
+    fn renders_every_step_with_a_timeout() {
+        let workflow = release_artifacts_workflow("main", "release", &["KEY".to_owned()]).unwrap();
+        let steps = workflow_steps(&workflow);
+
+        assert_eq!(steps.len(), 19);
+        for (step, next) in steps {
+            let expected = if step == "      - name: Build the release artifacts" {
+                "        timeout-minutes: 30"
+            } else {
+                "        timeout-minutes: 5"
+            };
+            assert_eq!(next, expected, "{step}");
+        }
     }
 
     #[test]

@@ -262,7 +262,7 @@ pub(crate) fn publish_workflow(packages: &[WorkspacePackage], branch: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{Environment, Project, shell_quote};
+    use crate::test_support::{Environment, Project, shell_quote, workflow_steps};
 
     fn cargo_output(project: &Project, environment: &mut Environment, output: &str) {
         let output = project.write("metadata.json", output);
@@ -575,28 +575,16 @@ reviewers = ["Team:123"]
     #[test]
     fn generated_workflow_gives_every_step_a_timeout() {
         let workflow = publish_workflow(&[package("first", "1.2.3")], "main").unwrap();
-        let lines: Vec<&str> = workflow.lines().collect();
-        // Each item of a job's `steps:` list, whatever its first key.
-        let mut steps = Vec::new();
-        let mut in_steps = false;
-        for (index, line) in lines.iter().enumerate() {
-            if *line == "    steps:" {
-                in_steps = true;
-            } else if !line.is_empty() && !line.starts_with("      ") {
-                in_steps = false;
-            } else if in_steps && line.starts_with("      - ") {
-                steps.push(index);
-            }
-        }
+        let steps = workflow_steps(&workflow);
 
         assert_eq!(steps.len(), 14);
-        for index in steps {
-            let expected = if lines[index] == "      - name: Run tests" {
+        for (step, next) in steps {
+            let expected = if step == "      - name: Run tests" {
                 "        timeout-minutes: 10"
             } else {
                 "        timeout-minutes: 5"
             };
-            assert_eq!(lines[index + 1], expected, "{}", lines[index]);
+            assert_eq!(next, expected, "{step}");
         }
     }
 

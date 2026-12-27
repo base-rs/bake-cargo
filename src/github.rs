@@ -106,7 +106,6 @@ pub(crate) fn validate_setup(
     branch: &str,
     approvals: Option<u32>,
     checks: &[String],
-    reviewers: &[String],
     wait_timer: Option<u32>,
     environment: &str,
 ) -> Result<()> {
@@ -118,19 +117,6 @@ pub(crate) fn validate_setup(
     }
     if checks.iter().any(|check| check.trim().is_empty()) {
         return Err(Error::new("status check names cannot be empty"));
-    }
-    if reviewers.len() > 6 {
-        return Err(Error::new(
-            "GitHub environments allow at most six reviewers",
-        ));
-    }
-    if reviewers.is_empty() {
-        return Err(Error::new(
-            "configure at least one required environment reviewer before enabling crates.io publishing",
-        ));
-    }
-    for reviewer in reviewers {
-        validate_reviewer_reference(reviewer)?;
     }
     if wait_timer.is_some_and(|wait_timer| wait_timer > 43_200) {
         return Err(Error::new(
@@ -148,171 +134,6 @@ pub(crate) fn validate_environment(environment: &str) -> Result<()> {
             "environment must contain only letters, numbers, dots, underscores, or hyphens",
         ))
     }
-}
-
-fn parse_reviewer(value: &str) -> Result<(&str, u64)> {
-    let (kind, identifier) = value
-        .split_once(':')
-        .ok_or_else(|| Error::new(format!("reviewer {value:?} must use User:ID or Team:ID")))?;
-    if !matches!(kind, "User" | "Team") {
-        return Err(Error::new(format!(
-            "reviewer type in {value:?} must be User or Team"
-        )));
-    }
-    let identifier = identifier.parse::<u64>().map_err(|_| {
-        Error::new(format!(
-            "reviewer {value:?} must contain a numeric GitHub ID"
-        ))
-    })?;
-    Ok((kind, identifier))
-}
-
-fn validate_reviewer_reference(value: &str) -> Result<()> {
-    if parse_reviewer(value).is_ok() {
-        return Ok(());
-    }
-
-    let valid_part = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    };
-    if let Some((organization, team)) = value.split_once('/') {
-        if !valid_part(organization) || !valid_part(team) || team.contains('/') {
-            return Err(Error::new(format!(
-                "reviewer {value:?} must use a GitHub user login or organization/team slug"
-            )));
-        }
-    } else if !valid_part(value) {
-        return Err(Error::new(format!(
-            "reviewer {value:?} must use a GitHub user login or organization/team slug"
-        )));
-    }
-
-    Ok(())
-}
-
-#[derive(Debug)]
-pub(crate) struct ReviewerSet {
-    pub configured: Vec<String>,
-    pub resolved: Vec<String>,
-}
-
-/// Resolve configured user logins and organization/team slugs to GitHub IDs.
-/// Explicit `User:ID` and `Team:ID` values bypass the lookup.
-pub(crate) fn resolve_reviewers(
-    context: &Context,
-    repository: &Repository,
-    reviewers: &[String],
-) -> Result<ReviewerSet> {
-    let resolved = reviewers
-        .iter()
-        .map(|reviewer| {
-            validate_reviewer_reference(reviewer)?;
-            if parse_reviewer(reviewer).is_ok() {
-                return Ok(reviewer.clone());
-            }
-
-            let (kind, path) = if let Some((organization, team)) = reviewer.split_once('/') {
-                if !organization.eq_ignore_ascii_case(&repository.owner) {
-                    return Err(Error::new(format!(
-                        "reviewer team {reviewer:?} must belong to GitHub owner {:?}",
-                        repository.owner
-                    )));
-                }
-                ("Team", format!("orgs/{organization}/teams/{team}"))
-            } else {
-                ("User", format!("users/{reviewer}"))
-            };
-            let response = github_api(context, "GET", &path, None)?;
-            let identifier = response
-                .get("id")
-                .and_then(JsonValue::as_u64)
-                .ok_or_else(|| {
-                    Error::new(format!(
-                        "GitHub returned no numeric ID for reviewer {reviewer:?}"
-                    ))
-                })?;
-
-            Ok(format!("{kind}:{identifier}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    Ok(ReviewerSet {
-        configured: reviewers.to_vec(),
-        resolved,
-    })
-}
-
-impl ReviewerSet {
-    /// The configured reviewer that resolved to a `User:ID` or `Team:ID` value.
-    fn configured_name(&self, resolved: &str) -> Option<&str> {
-        self.resolved
-            .iter()
-            .zip(&self.configured)
-            .find(|(candidate, _)| *candidate == resolved)
-            .map(|(_, configured)| configured.as_str())
-    }
-}
-
-/// The command a maintainer runs to give a team access to the repository.
-fn grant_team_access_command(repository: &Repository, team: &str) -> String {
-    format!(
-        "gh api --method PUT orgs/{team_path}/repos/{} -f permission=maintain",
-        repository.full_name(),
-        team_path = team.replacen('/', "/teams/", 1),
-    )
-}
-
-/// List configured reviewer teams, named as organization/team slugs, that cannot access the repository.
-///
-/// GitHub silently drops environment reviewers who cannot access the repository, so check teams before saving the environment. Teams given as `Team:ID` have no slug to check; the read-back after saving still catches them.
-pub(crate) fn teams_without_access(
-    context: &Context,
-    repository: &Repository,
-    reviewers: &ReviewerSet,
-) -> Result<Vec<String>> {
-    let mut missing = Vec::new();
-    for reviewer in &reviewers.configured {
-        let Some((organization, team)) = reviewer.split_once('/') else {
-            continue;
-        };
-        let path = format!(
-            "orgs/{organization}/teams/{team}/repos/{}",
-            repository.full_name()
-        );
-        match github_api(context, "GET", &path, None) {
-            Ok(_) => {}
-            // GitHub answers 404 when the team cannot access the repository, and `gh api` reports the status on standard error.
-            Err(error) if error.to_string().contains("(HTTP 404)") => {
-                missing.push(reviewer.clone())
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(missing)
-}
-
-fn require_team_access(
-    context: &Context,
-    repository: &Repository,
-    reviewers: &ReviewerSet,
-) -> Result<()> {
-    let missing = teams_without_access(context, repository, reviewers)?;
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let commands = missing
-        .iter()
-        .map(|team| format!("  {}", grant_team_access_command(repository, team)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    Err(Error::new(format!(
-        "required reviewer team(s) {} cannot access {}, and GitHub silently drops environment reviewers without repository access, leaving nobody able to approve releases. Nothing was changed. Grant access deliberately, then run cargo:setup:github:apply again:\n{commands}",
-        missing.join(", "),
-        repository.full_name(),
-    )))
 }
 
 const BRANCH_RULESET: &str = "bake-cargo checks";
@@ -385,7 +206,7 @@ fn existing_approvals(existing: Option<&JsonValue>) -> Option<u32> {
     u32::try_from(count).ok()
 }
 
-/// Keep the rules of an existing ruleset whose types the desired ruleset does not set, such as a merge queue, after the managed rules.
+/// Keep the rules of an existing ruleset whose types the desired ruleset does not set, such as a merge queue, after the managed rules. A kept merge queue squashes.
 fn merge_ruleset(mut desired: JsonValue, existing: Option<&JsonValue>) -> JsonValue {
     let existing_rules = existing
         .and_then(|ruleset| ruleset.get("rules"))
@@ -400,48 +221,57 @@ fn merge_ruleset(mut desired: JsonValue, existing: Option<&JsonValue>) -> JsonVa
         .filter_map(|rule| rule.get("type").and_then(JsonValue::as_str))
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    rules.extend(existing_rules.into_iter().filter(|rule| {
-        rule.get("type")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|kind| !managed.iter().any(|managed| managed == kind))
-    }));
+    rules.extend(
+        existing_rules
+            .into_iter()
+            .filter(|rule| {
+                rule.get("type")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|kind| !managed.iter().any(|managed| managed == kind))
+            })
+            .map(|mut rule| {
+                // A release is one commit that raises the version, so the merge
+                // queue squashes too, like every other merge.
+                if rule.get("type").and_then(JsonValue::as_str) == Some("merge_queue")
+                    && let Some(parameters) = rule
+                        .get_mut("parameters")
+                        .and_then(JsonValue::as_object_mut)
+                {
+                    parameters.insert("merge_method".to_owned(), json!("SQUASH"));
+                }
+                rule
+            }),
+    );
     desired
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn setup_plan(
     repository: &Repository,
     branch: &str,
     rulesets: &PlannedRulesets,
-    reviewers: &ReviewerSet,
-    teams_without_access: &[String],
     wait_timer: Option<u32>,
     environment: &str,
 ) -> Value {
-    let mut environment_settings = environment_payload(&reviewers.resolved, wait_timer, None);
+    let mut environment_settings = environment_payload(wait_timer, None);
     environment_settings["name"] = json!(environment);
     environment_settings["deployment_branches"] = json!([branch]);
-    let missing_access = teams_without_access
-        .iter()
-        .map(|team| json!({"team": team, "grant": grant_team_access_command(repository, team)}))
-        .collect::<Vec<_>>();
+    environment_settings["required_reviewers"] = json!([]);
 
     json!({
         "repository": repository.full_name(),
         "branch_ruleset": rulesets.branch.payload,
         "tag_ruleset": rulesets.tag.payload,
-        "reviewers": {
-            "configured": reviewers.configured,
-            "resolved": reviewers.resolved,
-            "missing_repository_access": missing_access,
-        },
         "environment": environment_settings,
         "fork_pr_contributor_approval": {"approval_policy": fork_approval_policy(None)},
         "merge_settings": merge_settings(),
-        "preservation": "Existing managed rulesets keep the rules shown above that this task does not set, such as a merge queue, and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. Existing environment settings are preserved unless overridden above. An environment that deploys from all branches is restricted to the deployment branches above; an existing branch policy is kept. An existing all_external_contributors fork approval policy is preserved.",
+        "preservation": "Existing managed rulesets keep the rules shown above that this task does not set, such as a merge queue, which is set to squash, and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. The environment keeps its wait timer unless --wait-timer is passed, and deploys only from the deployment branches above: the task saves that branch policy and reads it back first, and fails with the environment's required reviewers still in place when it finds another policy. Only then does it remove the required reviewers, because merging a release pull request is the decision to publish. An existing all_external_contributors fork approval policy is preserved.",
         "apply": "cargo:setup:github:apply",
     })
 }
+
+/// GitHub Actions' app ID. Required checks must come from it, so that a commit status
+/// or a check run posted by anyone else with the same name cannot satisfy them.
+const GITHUB_ACTIONS_APP: u64 = 15368;
 
 fn branch_ruleset(branch: &str, approvals: u32, checks: &[String]) -> JsonValue {
     // Release notes are generated from squash commit subjects, so pull
@@ -461,7 +291,7 @@ fn branch_ruleset(branch: &str, approvals: u32, checks: &[String]) -> JsonValue 
         "type": "required_status_checks",
         "parameters": {
             "do_not_enforce_on_create": false,
-            "required_status_checks": checks.iter().map(|check| json!({"context": check})).collect::<Vec<_>>(),
+            "required_status_checks": checks.iter().map(|check| json!({"context": check, "integration_id": GITHUB_ACTIONS_APP})).collect::<Vec<_>>(),
             "strict_required_status_checks_policy": true,
         }
     }));
@@ -508,70 +338,33 @@ fn tag_ruleset(prefix: &str) -> JsonValue {
     })
 }
 
-fn environment_payload(
-    requested_reviewers: &[String],
-    wait_timer: Option<u32>,
-    existing: Option<&JsonValue>,
-) -> JsonValue {
+/// The environment's settings other than its required reviewers: the requested or existing wait timer, and a policy that deploys only from the branches the environment's branch policies name. A named branch policy is used because GitHub's "protected branches" environment policy does not recognize branches protected only by rulesets.
+fn environment_payload(wait_timer: Option<u32>, existing: Option<&JsonValue>) -> JsonValue {
     let mut payload = json!({});
-    let existing_protection_rules = existing
-        .and_then(|environment| environment.get("protection_rules"))
-        .and_then(JsonValue::as_array);
-    let existing_wait_timer = existing_protection_rules
-        .into_iter()
-        .flatten()
-        .find(|rule| rule.get("type").and_then(JsonValue::as_str) == Some("wait_timer"))
+    let existing_wait_timer = protection_rule(existing, "wait_timer")
         .and_then(|rule| rule.get("wait_timer"))
         .and_then(JsonValue::as_u64);
     if let Some(wait_timer) = wait_timer.or(existing_wait_timer.map(|timer| timer as u32)) {
         payload["wait_timer"] = json!(wait_timer);
     }
-
-    if !requested_reviewers.is_empty() {
-        let reviewers: Vec<_> = requested_reviewers
-            .iter()
-            .filter_map(|reviewer| parse_reviewer(reviewer).ok())
-            .map(|(kind, identifier)| json!({"type": kind, "id": identifier}))
-            .collect();
-        payload["prevent_self_review"] = json!(false);
-        payload["reviewers"] = json!(reviewers);
-    } else if let Some(existing_rules) = existing_protection_rules
-        && let Some(review_rule) = existing_rules
-            .iter()
-            .find(|rule| rule.get("type").and_then(JsonValue::as_str) == Some("required_reviewers"))
-    {
-        if let Some(prevent_self_review) = review_rule.get("prevent_self_review") {
-            payload["prevent_self_review"] = prevent_self_review.clone();
-        }
-        if let Some(reviewers) = review_rule.get("reviewers").and_then(JsonValue::as_array) {
-            payload["reviewers"] = json!(
-                reviewers
-                    .iter()
-                    .filter_map(|reviewer| {
-                        let kind = reviewer.get("type")?.as_str()?;
-                        let identifier = reviewer.get("reviewer")?.get("id")?.as_u64()?;
-                        Some(json!({"type": kind, "id": identifier}))
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
-    }
-
-    // Keep a deliberate branch policy. Otherwise deploy only from the
-    // configured branch, which the managed ruleset protects. A named branch
-    // policy is used because GitHub's "protected branches" environment policy
-    // does not recognize branches protected only by rulesets.
-    payload["deployment_branch_policy"] = existing_branch_policy(existing)
-        .cloned()
-        .unwrap_or_else(|| json!({"protected_branches": false, "custom_branch_policies": true}));
+    payload["deployment_branch_policy"] = custom_branch_policy();
     payload
 }
 
-/// GitHub reports `null` when an environment can deploy from all branches.
-fn existing_branch_policy(existing: Option<&JsonValue>) -> Option<&JsonValue> {
-    existing
-        .and_then(|environment| environment.get("deployment_branch_policy"))
-        .filter(|branch_policy| !branch_policy.is_null())
+fn custom_branch_policy() -> JsonValue {
+    json!({"protected_branches": false, "custom_branch_policies": true})
+}
+
+fn protection_rule<'environment>(
+    environment: Option<&'environment JsonValue>,
+    kind: &str,
+) -> Option<&'environment JsonValue> {
+    environment
+        .and_then(|environment| environment.get("protection_rules"))
+        .and_then(JsonValue::as_array)
+        .into_iter()
+        .flatten()
+        .find(|rule| rule.get("type").and_then(JsonValue::as_str) == Some(kind))
 }
 
 fn ensure_deployment_branch(
@@ -619,12 +412,11 @@ fn fork_approval_policy(existing: Option<&str>) -> &'static str {
 const FIRST_TIME_CONTRIBUTORS: &str = "first_time_contributors";
 const ALL_EXTERNAL_CONTRIBUTORS: &str = "all_external_contributors";
 
-// Release notes are generated from squash commit subjects, so the
-// repository allows only squash merges. A squash merge built from
-// concatenated commit messages buries the `Release:` trailer of a release
-// pull request under later review commits, where Git no longer parses it.
-// Taking the title and body from the pull request keeps the trailer at the
-// end of the merged commit message.
+// Release notes are generated from squash commit subjects, and their breaking
+// changes from `Breaking:` paragraphs in the commit body, so the repository
+// allows only squash merges and builds the merged commit from the pull
+// request's title and description rather than from the concatenated messages
+// of its review commits.
 fn merge_settings() -> JsonValue {
     json!({
         "allow_squash_merge": true,
@@ -679,14 +471,12 @@ fn existing_environment(
     github_api(context, "GET", &path, None).map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_setup(
     context: &Context,
     repository: &Repository,
     branch: &str,
     approvals: Option<u32>,
     checks: &[String],
-    reviewers: &ReviewerSet,
     wait_timer: Option<u32>,
     environment: &str,
 ) -> Result<Value> {
@@ -699,38 +489,31 @@ pub(crate) fn apply_setup(
             "the workspace has no publishable packages to protect",
         ));
     }
-    require_team_access(context, repository, reviewers)?;
     let existing_environment = existing_environment(context, repository, environment)?;
     let rulesets = plan_rulesets(context, repository, branch, approvals, checks)?;
 
     let branch_result = save_ruleset(context, repository, &rulesets.branch)?;
     let tag_result = save_ruleset(context, repository, &rulesets.tag)?;
-    let environment_body = environment_payload(
-        &reviewers.resolved,
-        wait_timer,
-        existing_environment.as_ref(),
-    );
     let environment_path = format!(
         "repos/{}/environments/{}",
         repository.full_name(),
         environment
     );
+    // Restrict the environment to the branch first. An update without a
+    // `reviewers` key keeps the required reviewers, until the restriction is confirmed.
+    let environment_body = environment_payload(wait_timer, existing_environment.as_ref());
     let environment_result =
         github_api(context, "PUT", &environment_path, Some(&environment_body))?;
-    let deployment_branch = if existing_branch_policy(existing_environment.as_ref()).is_none() {
-        ensure_deployment_branch(context, repository, environment, branch)?
+    let deployment_branch = ensure_deployment_branch(context, repository, environment, branch)?;
+    let saved = confirm_branch_policy(context, repository, environment, branch)?;
+    let reviewers_removed = if protection_rule(Some(&saved), "required_reviewers").is_some() {
+        remove_reviewers(context, &environment_path, wait_timer, &saved, environment)?;
+        true
     } else {
-        JsonValue::Null
+        false
     };
     let fork_approval_result = apply_fork_approval(context, repository)?;
     let merge_settings_result = apply_merge_settings(context, repository)?;
-    verify_environment_reviewers(
-        context,
-        repository,
-        environment,
-        &environment_body,
-        reviewers,
-    )?;
 
     Ok(json!({
         "repository": repository.full_name(),
@@ -738,85 +521,101 @@ pub(crate) fn apply_setup(
         "tag_ruleset": tag_result,
         "environment": environment_result,
         "deployment_branch": deployment_branch,
+        "required_reviewers_removed": reviewers_removed,
         "fork_pr_contributor_approval": fork_approval_result,
         "merge_settings": merge_settings_result,
     }))
 }
 
-/// Read the saved environment back and require every requested reviewer.
-///
-/// GitHub accepts an environment update that names reviewers without access to the repository, but silently leaves them out, so a successful response does not mean anyone can approve a release.
-fn verify_environment_reviewers(
+/// Read the environment back and require that it deploys only from `branch`, returning it. Otherwise fail, leaving its required reviewers in place.
+fn confirm_branch_policy(
     context: &Context,
     repository: &Repository,
     environment: &str,
-    requested: &JsonValue,
-    reviewers: &ReviewerSet,
-) -> Result<()> {
-    let Some(requested) = requested.get("reviewers").and_then(JsonValue::as_array) else {
-        return Ok(());
-    };
+    branch: &str,
+) -> Result<JsonValue> {
     let path = format!(
         "repos/{}/environments/{environment}",
         repository.full_name()
     );
     let saved = github_api(context, "GET", &path, None)?;
-    let saved_reviewers = saved
-        .get("protection_rules")
+    let unconfirmed = |reason: String| {
+        Error::new(format!(
+            "environment {environment} in {} {reason}, so it was left with its required reviewers. Delete its other deployment branch and tag policies at https://github.com/{}/settings/environments so that it deploys only from {branch}, then run cargo:setup:github:apply again",
+            repository.full_name(),
+            repository.full_name()
+        ))
+    };
+    if saved.get("deployment_branch_policy") != Some(&custom_branch_policy()) {
+        return Err(unconfirmed(format!(
+            "does not deploy only from selected branches (GitHub reports {})",
+            saved
+                .get("deployment_branch_policy")
+                .unwrap_or(&JsonValue::Null)
+        )));
+    }
+    let policies = github_api(
+        context,
+        "GET",
+        &format!("{path}/deployment-branch-policies?per_page=100"),
+        None,
+    )?;
+    let policies = policies
+        .get("branch_policies")
         .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|rule| rule.get("type").and_then(JsonValue::as_str) == Some("required_reviewers"))
-        .filter_map(|rule| rule.get("reviewers").and_then(JsonValue::as_array))
-        .flatten()
-        .filter_map(|reviewer| {
-            let kind = reviewer.get("type")?.as_str()?;
-            let identifier = reviewer.get("reviewer")?.get("id")?.as_u64()?;
-            Some(format!("{kind}:{identifier}"))
-        })
-        .collect::<Vec<_>>();
-    let missing = requested
+        .ok_or_else(|| {
+            Error::new("GitHub returned an invalid deployment branch policies response")
+        })?;
+    let others = policies
         .iter()
-        .map(|reviewer| {
+        .filter(|policy| {
+            policy.get("name").and_then(JsonValue::as_str) != Some(branch)
+                || policy.get("type").and_then(JsonValue::as_str) == Some("tag")
+        })
+        .map(|policy| {
             format!(
-                "{}:{}",
-                reviewer["type"].as_str().unwrap_or_default(),
-                reviewer["id"]
+                "{} {}",
+                policy
+                    .get("type")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("branch"),
+                policy
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default()
             )
         })
-        .filter(|reviewer| !saved_reviewers.contains(reviewer))
         .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Ok(());
+    if !others.is_empty() {
+        return Err(unconfirmed(format!(
+            "also deploys from {}",
+            others.join(", ")
+        )));
     }
+    if policies.is_empty() {
+        return Err(unconfirmed(format!("has no {branch} branch policy")));
+    }
+    Ok(saved)
+}
 
-    let mut fixes = Vec::new();
-    let mut unnamed = false;
-    let names = missing
-        .iter()
-        .map(|reviewer| match reviewers.configured_name(reviewer) {
-            Some(team) if team.contains('/') => {
-                fixes.push(format!("  {}", grant_team_access_command(repository, team)));
-                format!("{reviewer} ({team})")
-            }
-            _ => {
-                unnamed = true;
-                reviewer.clone()
-            }
-        })
-        .collect::<Vec<_>>();
-    if unnamed {
-        fixes.push(format!(
-            "  Give each missing team access to {}, or add each missing user as a collaborator.",
-            repository.full_name()
-        ));
+/// Remove the environment's required reviewers, and read it back to confirm that GitHub did.
+fn remove_reviewers(
+    context: &Context,
+    path: &str,
+    wait_timer: Option<u32>,
+    saved: &JsonValue,
+    environment: &str,
+) -> Result<()> {
+    let mut body = environment_payload(wait_timer, Some(saved));
+    body["reviewers"] = JsonValue::Null;
+    github_api(context, "PUT", path, Some(&body))?;
+    let updated = github_api(context, "GET", path, None)?;
+    if protection_rule(Some(&updated), "required_reviewers").is_some() {
+        return Err(Error::new(format!(
+            "GitHub kept the required reviewers of environment {environment} after they were removed; remove them in the environment's settings"
+        )));
     }
-    Err(Error::new(format!(
-        "GitHub saved environment {environment} in {} without required reviewer(s) {}, so nobody may be able to approve releases. GitHub silently drops reviewers who cannot access the repository. Grant access deliberately, then run cargo:setup:github:apply again:\n{}",
-        repository.full_name(),
-        names.join(", "),
-        fixes.join("\n"),
-    )))
+    Ok(())
 }
 
 /// Find the repository ruleset with a managed name, or one of its former names, and read its rules, which GitHub's ruleset list leaves out.
@@ -931,17 +730,6 @@ mod tests {
     use crate::test_support::{Environment, Project, shell_quote};
     use std::process::Command;
 
-    fn explicit_reviewers(reviewers: &[&str]) -> ReviewerSet {
-        let reviewers = reviewers
-            .iter()
-            .map(|reviewer| reviewer.to_string())
-            .collect::<Vec<_>>();
-        ReviewerSet {
-            configured: reviewers.clone(),
-            resolved: reviewers,
-        }
-    }
-
     fn with_fake_gh(project: &Project, environment: &mut Environment, script: &str) {
         project.executable("gh", script);
         environment.prepend_path(&project.root().join("bin"));
@@ -979,135 +767,44 @@ mod tests {
     }
 
     #[test]
-    fn environment_setup_allows_the_initiator_to_approve() {
-        let payload = environment_payload(&["User:123".to_owned()], None, None);
+    fn new_environments_deploy_only_from_named_branches_without_reviewers() {
+        let payload = environment_payload(None, None);
 
-        assert!(!payload["prevent_self_review"].as_bool().unwrap());
-        assert_eq!(payload["reviewers"][0]["type"], "User");
-        assert_eq!(payload["reviewers"][0]["id"], 123);
+        assert_eq!(
+            payload,
+            json!({"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}})
+        );
+        assert!(payload.get("reviewers").is_none());
+        assert!(payload.get("prevent_self_review").is_none());
         assert!(payload.get("name").is_none());
     }
 
     #[test]
     fn validates_repository_setup_inputs() {
+        assert!(validate_setup("main", Some(1), &[], None, "crates-io").is_ok());
+        assert!(validate_setup("main", None, &["check".to_owned()], Some(0), "crates-io").is_ok());
+        assert!(validate_setup("main", Some(6), &[], Some(43_200), "crates-io").is_ok());
+        assert!(validate_setup("feature/release", Some(1), &[], None, "crates-io").is_err());
         assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &["User:123".to_owned()],
-                None,
-                "crates-io"
-            )
-            .is_ok()
+            validate_setup("main", Some(7), &[], None, "crates-io")
+                .unwrap_err()
+                .to_string()
+                .contains("between zero and six")
         );
         assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &["socketry/managers".to_owned()],
-                None,
-                "crates-io"
-            )
-            .is_ok()
+            validate_setup("main", Some(1), &[" ".to_owned()], None, "crates-io")
+                .unwrap_err()
+                .to_string()
+                .contains("status check names cannot be empty")
         );
         assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &["ioquatix".to_owned()],
-                None,
-                "crates-io"
-            )
-            .is_ok()
+            validate_setup("main", Some(1), &[], Some(43_201), "crates-io")
+                .unwrap_err()
+                .to_string()
+                .contains("between zero and 43,200 minutes")
         );
-        assert!(validate_setup("main", Some(1), &[], &[], None, "crates-io").is_err());
-        assert!(validate_setup("feature/release", Some(1), &[], &[], None, "crates-io").is_err());
-        assert!(validate_setup("main", Some(7), &[], &[], None, "crates-io").is_err());
-        assert!(
-            validate_setup(
-                "main",
-                None,
-                &[],
-                &["User:123".to_owned()],
-                None,
-                "crates-io"
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_setup(
-                "main",
-                Some(7),
-                &[],
-                &["User:123".to_owned()],
-                None,
-                "crates-io"
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("between zero and six")
-        );
-        assert!(
-            validate_setup("main", Some(1), &[" ".to_owned()], &[], None, "crates-io").is_err()
-        );
-        assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &["Team:not-a-number".to_owned()],
-                None,
-                "crates-io"
-            )
-            .is_err()
-        );
-        assert!(validate_setup("main", Some(1), &[], &[], Some(43_201), "crates-io").is_err());
-        assert!(validate_setup("main", Some(1), &[], &[], None, "crates/io").is_err());
-        assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &[
-                    "a".to_owned(),
-                    "b".to_owned(),
-                    "c".to_owned(),
-                    "d".to_owned(),
-                    "e".to_owned(),
-                    "f".to_owned(),
-                    "g".to_owned(),
-                ],
-                None,
-                "crates-io"
-            )
-            .is_err()
-        );
-        assert!(
-            validate_setup(
-                "main",
-                Some(1),
-                &[],
-                &["User:123".to_owned()],
-                Some(43_201),
-                "crates-io"
-            )
-            .is_err()
-        );
-        assert!(validate_setup("main", Some(1), &[], &["User:123".to_owned()], None, "").is_err());
-    }
-
-    #[test]
-    fn accepts_only_supported_reviewer_identifiers() {
-        assert_eq!(parse_reviewer("User:123").unwrap(), ("User", 123));
-        assert_eq!(parse_reviewer("Team:456").unwrap(), ("Team", 456));
-        assert!(parse_reviewer("user:123").is_err());
-        assert!(parse_reviewer("Team:abc").is_err());
-        assert!(validate_reviewer_reference("bad org/team").is_err());
-        assert!(validate_reviewer_reference("socketry/bad/team").is_err());
-        assert!(validate_reviewer_reference("bad login").is_err());
+        assert!(validate_setup("main", Some(1), &[], None, "crates/io").is_err());
+        assert!(validate_setup("main", Some(1), &[], None, "").is_err());
     }
 
     #[test]
@@ -1186,58 +883,6 @@ mod tests {
                 "{url}"
             );
         }
-    }
-
-    #[test]
-    fn resolves_user_and_team_reviewers_and_rejects_invalid_lookups() {
-        let mut environment = Environment::new();
-        let project = Project::new();
-        with_fake_gh(
-            &project,
-            &mut environment,
-            "#!/bin/sh\ncase \"$*\" in\n  'api --method GET users/ioquatix') printf '%s' '{\"id\":42}' ;;\n  'api --method GET orgs/Socketry/teams/managers') printf '%s' '{\"id\":99}' ;;\n  'api --method GET users/missing') printf '%s' '{}' ;;\n  'api --method GET users/denied') echo denied >&2; exit 1 ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
-        );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        let resolved = resolve_reviewers(
-            &project.context(),
-            &repository,
-            &[
-                "User:7".to_owned(),
-                "ioquatix".to_owned(),
-                "Socketry/managers".to_owned(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(resolved.configured[0], "User:7");
-        assert_eq!(resolved.resolved, ["User:7", "User:42", "Team:99"]);
-        assert!(
-            resolve_reviewers(&project.context(), &repository, &["bad login".to_owned()]).is_err()
-        );
-        assert!(
-            resolve_reviewers(
-                &project.context(),
-                &repository,
-                &["other-org/managers".to_owned()]
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("must belong to GitHub owner")
-        );
-        assert!(
-            resolve_reviewers(&project.context(), &repository, &["missing".to_owned()])
-                .unwrap_err()
-                .to_string()
-                .contains("no numeric ID")
-        );
-        assert!(
-            resolve_reviewers(&project.context(), &repository, &["denied".to_owned()])
-                .unwrap_err()
-                .to_string()
-                .contains("denied")
-        );
     }
 
     #[test]
@@ -1369,93 +1014,101 @@ mod tests {
     }
 
     #[test]
-    fn preserves_existing_environment_protection_settings() {
+    fn keeps_the_existing_wait_timer_and_restricts_the_branch_policy() {
+        let custom = json!({"protected_branches": false, "custom_branch_policies": true});
+        for existing in [
+            json!({
+                "protection_rules": [{"type": "wait_timer", "wait_timer": 15}],
+                "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false}
+            }),
+            json!({
+                "protection_rules": [{"type": "wait_timer", "wait_timer": 15}],
+                "deployment_branch_policy": null
+            }),
+            json!({"protection_rules": [{"type": "wait_timer", "wait_timer": 15}]}),
+        ] {
+            let payload = environment_payload(None, Some(&existing));
+
+            assert_eq!(
+                payload,
+                json!({"wait_timer": 15, "deployment_branch_policy": custom}),
+                "{existing}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_wait_timer_overrides_the_existing_one() {
+        let existing = json!({
+            "protection_rules": [{"type": "wait_timer", "wait_timer": 15}],
+            "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false}
+        });
+
+        assert_eq!(
+            environment_payload(Some(30), Some(&existing))["wait_timer"],
+            30
+        );
+        assert_eq!(environment_payload(Some(0), None)["wait_timer"], 0);
+    }
+
+    #[test]
+    fn ignores_wait_timer_rules_without_a_numeric_timer() {
+        for existing in [
+            json!({}),
+            json!({"protection_rules": {}}),
+            json!({"protection_rules": [{}, {"type": 7}, {"type": "branch_policy"}]}),
+            json!({"protection_rules": [{"type": "wait_timer"}]}),
+            json!({"protection_rules": [{"type": "wait_timer", "wait_timer": "15"}]}),
+        ] {
+            assert!(
+                environment_payload(None, Some(&existing))
+                    .get("wait_timer")
+                    .is_none(),
+                "{existing}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_an_environment_protection_rule_by_type() {
+        let environment = json!({
+            "protection_rules": [
+                {"type": "wait_timer", "wait_timer": 5},
+                {"type": "required_reviewers", "reviewers": []}
+            ]
+        });
+
+        assert_eq!(
+            protection_rule(Some(&environment), "required_reviewers"),
+            Some(&json!({"type": "required_reviewers", "reviewers": []}))
+        );
+        assert_eq!(protection_rule(Some(&environment), "branch_policy"), None);
+        assert_eq!(protection_rule(Some(&json!({})), "wait_timer"), None);
+        assert_eq!(
+            protection_rule(Some(&json!({"protection_rules": null})), "wait_timer"),
+            None
+        );
+        assert_eq!(protection_rule(None, "wait_timer"), None);
+    }
+
+    #[test]
+    fn restricting_an_environment_leaves_its_reviewers_alone() {
         let existing = json!({
             "protection_rules": [
                 {"type": "wait_timer", "wait_timer": 15},
                 {"type": "required_reviewers", "prevent_self_review": true, "reviewers": [
-                    {"type": "Team", "reviewer": {"id": 42}},
-                    {"type": "User", "reviewer": {"id": 7}},
-                    {"type": "Team", "reviewer": {}},
-                    {},
-                    {"type": 7},
-                    {"type": "User"},
-                    {"type": "User", "reviewer": {"id": "not numeric"}}
+                    {"type": "User", "reviewer": {"id": 7, "login": "maintainer"}}
                 ]}
             ],
-            "deployment_branch_policy": {"protected_branches": true}
+            "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false}
         });
-        let payload = environment_payload(&[], None, Some(&existing));
-
-        assert_eq!(payload["wait_timer"], 15);
-        assert_eq!(payload["prevent_self_review"], true);
+        // GitHub keeps the required reviewers of an update without a `reviewers` key.
         assert_eq!(
-            payload["reviewers"],
-            json!([
-                {"type": "Team", "id": 42},
-                {"type": "User", "id": 7}
-            ])
-        );
-        assert_eq!(
-            payload["deployment_branch_policy"]["protected_branches"],
-            true
-        );
-    }
-
-    #[test]
-    fn tolerates_existing_review_rules_with_incomplete_settings() {
-        let existing = json!({
-            "protection_rules": [{"type": "required_reviewers", "prevent_self_review": false}]
-        });
-        let payload = environment_payload(&[], None, Some(&existing));
-        assert_eq!(payload["prevent_self_review"], false);
-        assert!(payload.get("reviewers").is_none());
-    }
-
-    #[test]
-    fn preserves_existing_reviewers_when_self_review_setting_is_absent() {
-        let existing = json!({
-            "protection_rules": [{
-                "type": "required_reviewers",
-                "reviewers": [{"type": "User", "reviewer": {"id": 7}}]
-            }]
-        });
-        let payload = environment_payload(&[], None, Some(&existing));
-
-        assert!(payload.get("prevent_self_review").is_none());
-        assert_eq!(payload["reviewers"], json!([{"type": "User", "id": 7}]));
-    }
-
-    #[test]
-    fn preserves_existing_environment_without_a_reviewer_rule() {
-        let existing = json!({
-            "protection_rules": [{"type": "wait_timer", "wait_timer": 15}],
-            "deployment_branch_policy": {"protected_branches": true}
-        });
-        let payload = environment_payload(&[], None, Some(&existing));
-
-        assert_eq!(payload["wait_timer"], 15);
-        assert_eq!(
-            payload["deployment_branch_policy"]["protected_branches"],
-            true
-        );
-        assert!(payload.get("prevent_self_review").is_none());
-        assert!(payload.get("reviewers").is_none());
-    }
-
-    #[test]
-    fn explicit_environment_values_override_preserved_values() {
-        let existing = json!({
-            "protection_rules": [{"type": "wait_timer", "wait_timer": 15}],
-            "deployment_branch_policy": {"protected_branches": true}
-        });
-        let payload = environment_payload(&["Team:123".to_owned()], Some(30), Some(&existing));
-
-        assert_eq!(payload["wait_timer"], 30);
-        assert_eq!(payload["reviewers"][0]["id"], 123);
-        assert_eq!(
-            payload["deployment_branch_policy"]["protected_branches"],
-            true
+            environment_payload(None, Some(&existing)),
+            json!({
+                "wait_timer": 15,
+                "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}
+            })
         );
     }
 
@@ -1782,14 +1435,28 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_merge_queue_squashes() {
+        let desired = branch_ruleset("main", 0, &["check".to_owned()]);
+        let merged = merge_ruleset(
+            desired.clone(),
+            Some(&json!({"rules": [
+                {"type": "merge_queue", "parameters": {"merge_method": "REBASE", "grouping_strategy": "ALLGREEN"}},
+            ]})),
+        );
+        assert_eq!(
+            merged["rules"][3],
+            json!({"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "grouping_strategy": "ALLGREEN"}})
+        );
+        // A rule that GitHub reports without parameters is kept as it is.
+        let merged = merge_ruleset(desired, Some(&json!({"rules": [{"type": "merge_queue"}]})));
+        assert_eq!(merged["rules"][3], json!({"type": "merge_queue"}));
+    }
+
+    #[test]
     fn builds_setup_plan_and_preserves_requested_settings() {
         let repository = Repository {
             owner: "socketry".to_owned(),
             name: "example".to_owned(),
-        };
-        let reviewers = ReviewerSet {
-            configured: vec!["socketry/managers".to_owned()],
-            resolved: vec!["Team:123".to_owned()],
         };
         let rulesets = PlannedRulesets {
             branch: PlannedRuleset {
@@ -1801,27 +1468,20 @@ mod tests {
                 payload: tag_ruleset("base-v"),
             },
         };
-        let plan = setup_plan(
-            &repository,
-            "main",
-            &rulesets,
-            &reviewers,
-            &["socketry/managers".to_owned()],
-            Some(10),
-            "crates-io",
-        );
+        let plan = setup_plan(&repository, "main", &rulesets, Some(10), "crates-io");
 
         assert_eq!(plan["repository"], "socketry/example");
-        assert_eq!(plan["reviewers"]["configured"][0], "socketry/managers");
+        assert!(plan.get("reviewers").is_none());
         assert_eq!(
-            plan["reviewers"]["missing_repository_access"],
-            json!([{
-                "team": "socketry/managers",
-                "grant": "gh api --method PUT orgs/socketry/teams/managers/repos/socketry/example -f permission=maintain",
-            }])
+            plan["environment"],
+            json!({
+                "name": "crates-io",
+                "wait_timer": 10,
+                "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true},
+                "deployment_branches": ["main"],
+                "required_reviewers": [],
+            })
         );
-        assert_eq!(plan["environment"]["name"], "crates-io");
-        assert_eq!(plan["environment"]["wait_timer"], 10);
         assert_eq!(
             plan["tag_ruleset"]["conditions"]["ref_name"]["include"],
             json!(["refs/tags/v*", "refs/tags/base-v*"])
@@ -1830,11 +1490,6 @@ mod tests {
             plan["branch_ruleset"]["rules"][0]["parameters"]["required_approving_review_count"],
             2
         );
-        assert_eq!(
-            plan["environment"]["deployment_branch_policy"]["custom_branch_policies"],
-            true
-        );
-        assert_eq!(plan["environment"]["deployment_branches"], json!(["main"]));
         assert_eq!(
             plan["fork_pr_contributor_approval"]["approval_policy"],
             "first_time_contributors"
@@ -1849,77 +1504,238 @@ mod tests {
                 "squash_merge_commit_message": "PR_BODY",
             })
         );
+        let preservation = plan["preservation"].as_str().unwrap();
+        assert!(
+            preservation.contains("keeps its wait timer unless --wait-timer is passed"),
+            "{preservation}"
+        );
+        assert!(
+            preservation.contains("fails with the environment's required reviewers still in place"),
+            "{preservation}"
+        );
+        assert!(
+            preservation.contains("Only then does it remove the required reviewers"),
+            "{preservation}"
+        );
+        assert_eq!(plan["apply"], "cargo:setup:github:apply");
+
+        let plan = setup_plan(&repository, "release", &rulesets, None, "production");
+        assert_eq!(
+            plan["environment"],
+            json!({
+                "name": "production",
+                "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true},
+                "deployment_branches": ["release"],
+                "required_reviewers": [],
+            })
+        );
+    }
+
+    /// A fake `gh` for `apply_setup` in `socketry/example` with environment `crates-io`. It logs each request to `requests.log`, and answers from fixture files in its directory: the environment list from `environments.json` (none when absent), the Nth read of the environment from `environment-N.json`, the Nth read of its deployment branch policies from `branch-policies-N.json`, and ruleset `ID` from `ruleset-ID.json`. It saves the body of the Nth environment update as `environment-update-N.json`, and of the other changes as `*-request.json`. The request named by `BAKE_TEST_SETUP_FAILURE`, such as `environment-update-2` for the second environment update, fails.
+    const SETUP_GH: &str = r#"#!/bin/sh
+printf '%s\n' "$3 $4" >> requests.log
+next() {
+  count=$(cat "count-$1" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  printf '%s' "$count" > "count-$1"
+  if [ "$1-$count" = "$BAKE_TEST_SETUP_FAILURE" ]; then echo 'injected failure' >&2; exit 1; fi
+}
+case "$3 $4" in
+  'GET repos/socketry/example/environments?per_page=100')
+    next environments
+    if [ -f environments.json ]; then cat environments.json; else printf '%s' '{"environments":[]}'; fi ;;
+  'GET repos/socketry/example/environments/crates-io')
+    next environment
+    cat "environment-$count.json" ;;
+  'PUT repos/socketry/example/environments/crates-io')
+    cat > environment-request.json
+    next environment-update
+    mv environment-request.json "environment-update-$count.json"
+    printf '%s' '{"name":"crates-io"}' ;;
+  'GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100')
+    next branch-policies
+    cat "branch-policies-$count.json" ;;
+  'POST repos/socketry/example/environments/crates-io/deployment-branch-policies')
+    cat > deployment-branch-request.json
+    next deployment-branch-create
+    printf '%s' '{"id":1,"name":"main","type":"branch"}' ;;
+  'GET repos/socketry/example/rulesets?per_page=100')
+    next rulesets
+    if [ -f rulesets.json ]; then cat rulesets.json; else printf '%s' '[]'; fi ;;
+  'GET repos/socketry/example/rulesets/'*)
+    next ruleset
+    cat "ruleset-${4##*/}.json" ;;
+  'POST repos/socketry/example/rulesets')
+    cat >/dev/null
+    next ruleset-save
+    printf '%s' '{"created":true}' ;;
+  'PUT repos/socketry/example/rulesets/'*)
+    cat > "ruleset-${4##*/}-request.json"
+    next ruleset-save
+    printf '%s' '{"updated":true}' ;;
+  'GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval')
+    next fork-approval-read
+    if [ -f fork-approval.json ]; then cat fork-approval.json; else printf '%s' '{"approval_policy":"first_time_contributors"}'; fi ;;
+  'PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval')
+    cat > fork-approval-request.json
+    next fork-approval-update ;;
+  'PATCH repos/socketry/example')
+    cat > merge-settings-request.json
+    next merge-settings
+    printf '%s' '{"full_name":"socketry/example"}' ;;
+  *) echo unexpected-request >&2; exit 1 ;;
+esac
+"#;
+
+    /// A single-package project with `SETUP_GH` on `PATH` and the given fixture files.
+    fn setup_project(environment: &mut Environment, fixtures: &[(&str, JsonValue)]) -> Project {
+        let project = Project::new();
+        project.single_package("fixture", "1.2.3");
+        project.cargo_proxy(environment, None);
+        with_fake_gh(&project, environment, SETUP_GH);
+        for (name, contents) in fixtures {
+            project.write(name, &contents.to_string());
+        }
+        project
+    }
+
+    fn apply_example(project: &Project, wait_timer: Option<u32>) -> Result<Value> {
+        apply_setup(
+            &project.context(),
+            &Repository {
+                owner: "socketry".to_owned(),
+                name: "example".to_owned(),
+            },
+            "main",
+            Some(1),
+            &["check".to_owned()],
+            wait_timer,
+            "crates-io",
+        )
+    }
+
+    fn requested(project: &Project, name: &str) -> JsonValue {
+        serde_json::from_slice(&std::fs::read(project.root().join(name)).unwrap()).unwrap()
+    }
+
+    fn requests(project: &Project) -> Vec<String> {
+        std::fs::read_to_string(project.root().join("requests.log"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn custom_policy() -> JsonValue {
+        json!({"protected_branches": false, "custom_branch_policies": true})
+    }
+
+    fn main_branch_policy() -> JsonValue {
+        json!({"total_count": 1, "branch_policies": [{"id": 1, "name": "main", "type": "branch"}]})
+    }
+
+    /// An existing environment as GitHub reports it, with a wait timer, required reviewers, and the given deployment branch policy.
+    fn environment_with_reviewers(policy: JsonValue) -> JsonValue {
+        json!({
+            "name": "crates-io",
+            "protection_rules": [
+                {"id": 1, "type": "wait_timer", "wait_timer": 5},
+                {"id": 2, "type": "required_reviewers", "prevent_self_review": true, "reviewers": [
+                    {"type": "User", "reviewer": {"id": 77, "login": "maintainer"}},
+                    {"type": "Team", "reviewer": {"id": 9, "slug": "releasers"}}
+                ]}
+            ],
+            "deployment_branch_policy": policy,
+        })
+    }
+
+    fn environment_without_reviewers() -> JsonValue {
+        json!({
+            "name": "crates-io",
+            "protection_rules": [{"id": 1, "type": "wait_timer", "wait_timer": 5}],
+            "deployment_branch_policy": custom_policy(),
+        })
+    }
+
+    /// The update that restricts the environment to its branch policies, which keeps its reviewers by not naming them.
+    fn kept_reviewers_update(wait_timer: u32) -> JsonValue {
+        json!({
+            "wait_timer": wait_timer,
+            "deployment_branch_policy": custom_policy(),
+        })
+    }
+
+    /// The fixtures of an existing environment with required reviewers, which GitHub restricts to `main` and then removes the reviewers from.
+    fn existing_environment_fixtures() -> Vec<(&'static str, JsonValue)> {
+        vec![
+            (
+                "environments.json",
+                json!({"total_count": 1, "environments": [{"name": "crates-io"}]}),
+            ),
+            (
+                "environment-1.json",
+                environment_with_reviewers(
+                    json!({"protected_branches": true, "custom_branch_policies": false}),
+                ),
+            ),
+            ("branch-policies-1.json", main_branch_policy()),
+            (
+                "environment-2.json",
+                environment_with_reviewers(custom_policy()),
+            ),
+            ("branch-policies-2.json", main_branch_policy()),
+            ("environment-3.json", environment_without_reviewers()),
+        ]
     }
 
     #[test]
     fn applies_rulesets_and_a_new_environment_without_hitting_github() {
         let mut environment = Environment::new();
-        let project = Project::new();
-        project.write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"crates/alpha\"]\nresolver = \"3\"\n",
-        );
-        project.write(
-            "crates/alpha/Cargo.toml",
-            "[package]\nname = \"alpha\"\nversion = \"1.2.3\"\nedition = \"2024\"\n",
-        );
-        project.write("crates/alpha/src/lib.rs", "// fixture\n");
-        with_fake_gh(
-            &project,
+        let project = setup_project(
             &mut environment,
-            "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/example/environments?per_page=100') printf '%s' '{\"environments\":[]}' ;;\n  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[]' ;;\n  'POST repos/socketry/example/rulesets') cat >/dev/null; printf '%s' '{\"created\":true}' ;;\n  'PUT repos/socketry/example/environments/crates-io') cat > requested-environment.json; printf '%s' '{\"name\":\"crates-io\"}' ;;\n  'GET repos/socketry/example/environments/crates-io') printf '%s' '{\"protection_rules\":[{\"type\":\"required_reviewers\",\"reviewers\":[{\"type\":\"User\",\"reviewer\":{\"id\":123}}]}]}' ;;\n  'GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100') printf '%s' '{\"branch_policies\":[]}' ;;\n  'POST repos/socketry/example/environments/crates-io/deployment-branch-policies') cat > requested-deployment-branch.json; printf '%s' '{\"name\":\"main\",\"type\":\"branch\"}' ;;\n  'GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval') printf '%s' '{\"approval_policy\":\"first_time_contributors\"}' ;;\n  'PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval') cat > requested-fork-approval.json ;;\n  'PATCH repos/socketry/example') cat > requested-merge-settings.json; printf '%s' '{\"full_name\":\"socketry/example\"}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
+            &[
+                (
+                    "environment-1.json",
+                    json!({"name": "crates-io", "protection_rules": [], "deployment_branch_policy": custom_policy()}),
+                ),
+                (
+                    "branch-policies-1.json",
+                    json!({"total_count": 0, "branch_policies": []}),
+                ),
+                ("branch-policies-2.json", main_branch_policy()),
+            ],
         );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        let result = apply_setup(
-            &project.context(),
-            &repository,
-            "main",
-            Some(1),
-            &["check".to_owned()],
-            &explicit_reviewers(&["User:123"]),
-            None,
-            "crates-io",
-        )
-        .unwrap();
+
+        let result = apply_example(&project, None).unwrap();
+        assert_eq!(result["repository"], "socketry/example");
         assert_eq!(result["branch_ruleset"]["created"], true);
         assert_eq!(result["tag_ruleset"]["created"], true);
-        let environment_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-environment.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(environment_body["reviewers"][0]["id"], 123);
+        assert_eq!(result["environment"], json!({"name": "crates-io"}));
+        // A new environment gets no reviewers and no wait timer, and is saved once.
         assert_eq!(
-            environment_body["deployment_branch_policy"],
-            json!({"protected_branches": false, "custom_branch_policies": true})
+            requested(&project, "environment-update-1.json"),
+            json!({"deployment_branch_policy": custom_policy()})
         );
-        let deployment_branch_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-deployment-branch.json")).unwrap(),
-        )
-        .unwrap();
+        assert!(!project.root().join("environment-update-2.json").exists());
+        assert_eq!(result["required_reviewers_removed"], false);
+        // Without a main policy, the deployment branch is created.
         assert_eq!(
-            deployment_branch_body,
+            requested(&project, "deployment-branch-request.json"),
             json!({"name": "main", "type": "branch"})
         );
-        assert_eq!(result["deployment_branch"]["name"], "main");
         assert_eq!(
-            result["fork_pr_contributor_approval"]["approval_policy"],
-            "first_time_contributors"
+            result["deployment_branch"],
+            json!({"id": 1, "name": "main", "type": "branch"})
         );
-        let fork_approval_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-fork-approval.json")).unwrap(),
-        )
-        .unwrap();
         assert_eq!(
-            fork_approval_body,
+            requested(&project, "fork-approval-request.json"),
             json!({"approval_policy": "first_time_contributors"})
         );
-        let merge_settings_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-merge-settings.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(
+            result["fork_pr_contributor_approval"],
+            json!({"approval_policy": "first_time_contributors"})
+        );
+        let merge_settings_body = requested(&project, "merge-settings-request.json");
         assert_eq!(
             merge_settings_body,
             json!({
@@ -1931,223 +1747,363 @@ mod tests {
             })
         );
         assert_eq!(result["merge_settings"], merge_settings_body);
+        assert_eq!(
+            requests(&project),
+            [
+                "GET repos/socketry/example/environments?per_page=100",
+                "GET repos/socketry/example/rulesets?per_page=100",
+                "GET repos/socketry/example/rulesets?per_page=100",
+                "POST repos/socketry/example/rulesets",
+                "POST repos/socketry/example/rulesets",
+                "PUT repos/socketry/example/environments/crates-io",
+                "GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100",
+                "POST repos/socketry/example/environments/crates-io/deployment-branch-policies",
+                "GET repos/socketry/example/environments/crates-io",
+                "GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100",
+                "GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval",
+                "PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval",
+                "PATCH repos/socketry/example",
+            ]
+        );
     }
 
     #[test]
     fn apply_setup_reports_failures_from_each_github_stage() {
         let mut environment = Environment::new();
-        let project = Project::new();
-        project.single_package("fixture", "1.2.3");
-        project.cargo_proxy(&mut environment, None);
-        let gets_file = project.root().join("ruleset-gets");
-        let script = r#"#!/bin/sh
-case "$3 $4" in
-  'GET repos/socketry/example/environments?per_page=100')
-    if [ "$BAKE_TEST_SETUP_FAILURE" = environments ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{"environments":[]}' ;;
-  'GET repos/socketry/example/rulesets?per_page=100')
-    count=$(cat "$BAKE_TEST_RULESET_GETS" 2>/dev/null || echo 0)
-    count=$((count + 1))
-    printf '%s' "$count" > "$BAKE_TEST_RULESET_GETS"
-    if [ "$count" = "$BAKE_TEST_SETUP_FAILURE" ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '[]' ;;
-  'POST repos/socketry/example/rulesets')
-    cat >/dev/null
-    count=$(cat "$BAKE_TEST_RULESET_POSTS" 2>/dev/null || echo 0)
-    count=$((count + 1))
-    printf '%s' "$count" > "$BAKE_TEST_RULESET_POSTS"
-    if [ "save-$count" = "$BAKE_TEST_SETUP_FAILURE" ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{}' ;;
-  'PUT repos/socketry/example/environments/crates-io')
-    cat >/dev/null
-    if [ "$BAKE_TEST_SETUP_FAILURE" = environment-update ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{}' ;;
-  'GET repos/socketry/example/environments/crates-io')
-    if [ "$BAKE_TEST_SETUP_FAILURE" = environment-read-back ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{"protection_rules":[{"type":"required_reviewers","reviewers":[{"type":"User","reviewer":{"id":123}}]}]}' ;;
-  'GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100')
-    if [ "$BAKE_TEST_SETUP_FAILURE" = deployment-branches-read ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{"branch_policies":[]}' ;;
-  'POST repos/socketry/example/environments/crates-io/deployment-branch-policies')
-    cat >/dev/null
-    if [ "$BAKE_TEST_SETUP_FAILURE" = deployment-branch-create ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{}' ;;
-  'GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval')
-    if [ "$BAKE_TEST_SETUP_FAILURE" = fork-approval-read ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{"approval_policy":"first_time_contributors"}' ;;
-  'PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval')
-    cat >/dev/null
-    if [ "$BAKE_TEST_SETUP_FAILURE" = fork-approval-update ]; then echo 'injected failure' >&2; exit 1; fi ;;
-  'PATCH repos/socketry/example')
-    cat >/dev/null
-    if [ "$BAKE_TEST_SETUP_FAILURE" = merge-settings ]; then echo 'injected failure' >&2; exit 1; fi
-    printf '%s' '{}' ;;
-  *) echo unexpected-request >&2; exit 1 ;;
-esac
-"#;
-        with_fake_gh(&project, &mut environment, script);
-        environment.set("BAKE_TEST_RULESET_GETS", gets_file.as_os_str());
-        let posts_file = project.root().join("ruleset-posts");
-        environment.set("BAKE_TEST_RULESET_POSTS", posts_file.as_os_str());
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
+        let mut fixtures = existing_environment_fixtures();
+        fixtures[2] = (
+            "branch-policies-1.json",
+            json!({"total_count": 0, "branch_policies": []}),
+        );
+
+        let project = setup_project(&mut environment, &fixtures);
+        assert_eq!(
+            apply_example(&project, None).unwrap()["required_reviewers_removed"],
+            true
+        );
 
         for failure in [
-            "environments",
-            "1",
-            "2",
-            "save-1",
-            "save-2",
-            "environment-update",
-            "deployment-branches-read",
-            "deployment-branch-create",
-            "fork-approval-read",
-            "fork-approval-update",
-            "merge-settings",
-            "environment-read-back",
+            "environments-1",
+            "environment-1",
+            "rulesets-1",
+            "rulesets-2",
+            "ruleset-save-1",
+            "ruleset-save-2",
+            "environment-update-1",
+            "branch-policies-1",
+            "deployment-branch-create-1",
+            "environment-2",
+            "branch-policies-2",
+            "environment-update-2",
+            "environment-3",
+            "fork-approval-read-1",
+            "fork-approval-update-1",
+            "merge-settings-1",
         ] {
-            let _ = std::fs::remove_file(&gets_file);
-            let _ = std::fs::remove_file(&posts_file);
+            let project = setup_project(&mut environment, &fixtures);
             environment.set("BAKE_TEST_SETUP_FAILURE", failure);
+            let error = apply_example(&project, None).unwrap_err().to_string();
             assert!(
-                apply_setup(
-                    &project.context(),
-                    &repository,
-                    "main",
-                    Some(1),
-                    &["check".to_owned()],
-                    &explicit_reviewers(&["User:123"]),
-                    None,
-                    "crates-io",
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("injected failure"),
+                error.contains("injected failure"),
+                "failure stage {failure}: {error}"
+            );
+            // The setup stops at the failed request.
+            assert!(
+                !project.root().join("merge-settings-request.json").exists()
+                    || failure == "merge-settings-1",
                 "failure stage {failure}"
             );
         }
 
+        let project = setup_project(&mut environment, &fixtures);
+        environment.set("BAKE_TEST_SETUP_FAILURE", "");
         let failed_cargo = project.executable(
             "cargo-failed",
             "#!/bin/sh\necho metadata denied >&2; exit 1\n",
         );
         environment.set("CARGO", failed_cargo.as_os_str());
         assert!(
-            apply_setup(
-                &project.context(),
-                &repository,
-                "main",
-                Some(1),
-                &["check".to_owned()],
-                &explicit_reviewers(&["User:123"]),
-                None,
-                "crates-io",
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("metadata denied")
+            apply_example(&project, None)
+                .unwrap_err()
+                .to_string()
+                .contains("metadata denied")
         );
+        assert!(!project.root().join("requests.log").exists());
     }
 
     #[test]
-    fn updates_existing_rulesets_and_preserves_environment_protection() {
+    fn updates_existing_rulesets_and_removes_reviewers_once_the_branch_policy_is_confirmed() {
         let mut environment = Environment::new();
-        let project = Project::new();
-        project.write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"crates/alpha\"]\nresolver = \"3\"\n",
-        );
-        project.write(
-            "crates/alpha/Cargo.toml",
-            "[package]\nname = \"alpha\"\nversion = \"1.2.3\"\nedition = \"2024\"\n",
-        );
-        project.write("crates/alpha/src/lib.rs", "// fixture\n");
-        with_fake_gh(
-            &project,
-            &mut environment,
-            "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/example/environments?per_page=100') printf '%s' '{\"environments\":[{\"name\":\"crates-io\"}]}' ;;\n  'GET repos/socketry/example/environments/crates-io') printf '%s' '{\"protection_rules\":[{\"type\":\"wait_timer\",\"wait_timer\":5},{\"type\":\"required_reviewers\",\"prevent_self_review\":true,\"reviewers\":[{\"type\":\"User\",\"reviewer\":{\"id\":77}}]}],\"deployment_branch_policy\":{\"protected_branches\":true}}' ;;\n  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[{\"name\":\"Socketry Cargo checks\",\"id\":42},{\"name\":\"Socketry Cargo release tags\",\"id\":43}]' ;;\n  'GET repos/socketry/example/rulesets/42') printf '%s' \"$BAKE_TEST_BRANCH_RULESET\" ;;\n  'GET repos/socketry/example/rulesets/43') printf '%s' '{\"rules\":[{\"type\":\"deletion\"}]}' ;;\n  'PUT repos/socketry/example/rulesets/42') cat > requested-branch-ruleset.json; printf '%s' '{\"updated\":true}' ;;\n  'PUT repos/socketry/example/rulesets/43') cat > requested-tag-ruleset.json; printf '%s' '{\"updated\":true}' ;;\n  'PUT repos/socketry/example/environments/crates-io') cat > requested-environment.json; printf '%s' '{}' ;;\n  'GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval') printf '%s' '{\"approval_policy\":\"all_external_contributors\"}' ;;\n  'PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval') cat > requested-fork-approval.json ;;\n  'PATCH repos/socketry/example') cat >/dev/null; printf '%s' '{}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
-        );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        environment.set(
-            "BAKE_TEST_BRANCH_RULESET",
-            existing_branch_ruleset_with_merge_queue().to_string(),
-        );
-        apply_setup(
-            &project.context(),
-            &repository,
-            "main",
-            None,
-            &["check".to_owned()],
-            &explicit_reviewers(&[]),
-            None,
-            "crates-io",
-        )
-        .unwrap();
-        let environment_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-environment.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(environment_body["wait_timer"], 5);
-        assert_eq!(environment_body["prevent_self_review"], true);
-        assert_eq!(environment_body["reviewers"][0]["id"], 77);
-        assert_eq!(
-            environment_body["deployment_branch_policy"]["protected_branches"],
-            true
-        );
-        let fork_approval_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-fork-approval.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            fork_approval_body,
-            json!({"approval_policy": "all_external_contributors"})
-        );
+        for (wait_timer, expected_wait_timer) in [(None, 5), (Some(30), 30)] {
+            let mut fixtures = existing_environment_fixtures();
+            fixtures.extend([
+                (
+                    "rulesets.json",
+                    json!([
+                        {"name": "Socketry Cargo checks", "id": 42},
+                        {"name": "Socketry Cargo release tags", "id": 43}
+                    ]),
+                ),
+                (
+                    "ruleset-42.json",
+                    existing_branch_ruleset_with_merge_queue(),
+                ),
+                ("ruleset-43.json", json!({"rules": [{"type": "deletion"}]})),
+                (
+                    "fork-approval.json",
+                    json!({"approval_policy": "all_external_contributors"}),
+                ),
+            ]);
+            let project = setup_project(&mut environment, &fixtures);
 
-        // The branch ruleset becomes squash-only, keeps its merge queue, and, without
-        // --approvals, keeps its required approval.
-        let branch_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-branch-ruleset.json")).unwrap(),
-        )
-        .unwrap();
-        let mut expected = branch_ruleset("main", 1, &["check".to_owned()]);
-        expected["rules"]
-            .as_array_mut()
-            .unwrap()
-            .push(existing_branch_ruleset_with_merge_queue()["rules"][3].clone());
-        assert_eq!(branch_body, expected);
-        let tag_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-tag-ruleset.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(tag_body, tag_ruleset("v"));
-        // Both rulesets were found by their former names, and are renamed.
-        assert_eq!(branch_body["name"], "bake-cargo checks");
-        assert_eq!(tag_body["name"], "bake-cargo release tags");
+            let result = apply_example(&project, wait_timer).unwrap();
+            // The first update restricts the environment to its branch policies and keeps
+            // its reviewers and, without --wait-timer, its wait timer.
+            assert_eq!(
+                requested(&project, "environment-update-1.json"),
+                kept_reviewers_update(expected_wait_timer)
+            );
+            // The existing main policy is reused rather than created again.
+            assert!(
+                !project
+                    .root()
+                    .join("deployment-branch-request.json")
+                    .exists()
+            );
+            assert_eq!(
+                result["deployment_branch"],
+                json!({"id": 1, "name": "main", "type": "branch"})
+            );
+            // Once the policy is confirmed, the second update removes the reviewers.
+            assert_eq!(
+                requested(&project, "environment-update-2.json"),
+                json!({
+                    "wait_timer": expected_wait_timer,
+                    "deployment_branch_policy": custom_policy(),
+                    "reviewers": null,
+                })
+            );
+            assert_eq!(result["required_reviewers_removed"], true);
+            assert_eq!(
+                requests(&project),
+                [
+                    "GET repos/socketry/example/environments?per_page=100",
+                    "GET repos/socketry/example/environments/crates-io",
+                    "GET repos/socketry/example/rulesets?per_page=100",
+                    "GET repos/socketry/example/rulesets/42",
+                    "GET repos/socketry/example/rulesets?per_page=100",
+                    "GET repos/socketry/example/rulesets/43",
+                    "PUT repos/socketry/example/rulesets/42",
+                    "PUT repos/socketry/example/rulesets/43",
+                    "PUT repos/socketry/example/environments/crates-io",
+                    "GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100",
+                    "GET repos/socketry/example/environments/crates-io",
+                    "GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100",
+                    "PUT repos/socketry/example/environments/crates-io",
+                    "GET repos/socketry/example/environments/crates-io",
+                    "GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval",
+                    "PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval",
+                    "PATCH repos/socketry/example",
+                ]
+            );
+            assert_eq!(
+                requested(&project, "fork-approval-request.json"),
+                json!({"approval_policy": "all_external_contributors"})
+            );
+
+            // The branch ruleset becomes squash-only, keeps its merge queue, and,
+            // without --approvals, keeps its required approval.
+            let branch_body = requested(&project, "ruleset-42-request.json");
+            let mut expected = branch_ruleset("main", 1, &["check".to_owned()]);
+            expected["rules"]
+                .as_array_mut()
+                .unwrap()
+                .push(existing_branch_ruleset_with_merge_queue()["rules"][3].clone());
+            assert_eq!(branch_body, expected);
+            let tag_body = requested(&project, "ruleset-43-request.json");
+            assert_eq!(tag_body, tag_ruleset("v"));
+            // Both rulesets were found by their former names, and are renamed.
+            assert_eq!(branch_body["name"], "bake-cargo checks");
+            assert_eq!(tag_body["name"], "bake-cargo release tags");
+        }
     }
 
     #[test]
-    fn restricts_unrestricted_environments_to_named_branches() {
-        let protected = json!({"protected_branches": false, "custom_branch_policies": true});
-        assert_eq!(
-            environment_payload(&[], None, None)["deployment_branch_policy"],
-            protected
+    fn keeps_an_existing_environment_without_reviewers_to_one_update() {
+        let mut environment = Environment::new();
+        let project = setup_project(
+            &mut environment,
+            &[
+                (
+                    "environments.json",
+                    json!({"environments": [{"name": "other"}, {"name": "crates-io"}]}),
+                ),
+                (
+                    "environment-1.json",
+                    json!({
+                        "name": "crates-io",
+                        "protection_rules": [{"type": "wait_timer", "wait_timer": 5}],
+                        "deployment_branch_policy": null,
+                    }),
+                ),
+                (
+                    "branch-policies-1.json",
+                    json!({"branch_policies": [{"name": "main"}]}),
+                ),
+                ("environment-2.json", environment_without_reviewers()),
+                (
+                    "branch-policies-2.json",
+                    json!({"branch_policies": [{"name": "main"}]}),
+                ),
+            ],
         );
-        let unrestricted = json!({"deployment_branch_policy": null});
+
+        let result = apply_example(&project, None).unwrap();
         assert_eq!(
-            environment_payload(&[], None, Some(&unrestricted))["deployment_branch_policy"],
-            protected
+            requested(&project, "environment-update-1.json"),
+            json!({"wait_timer": 5, "deployment_branch_policy": custom_policy()})
         );
-        let custom = json!({
-            "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}
-        });
+        assert!(!project.root().join("environment-update-2.json").exists());
+        assert_eq!(result["required_reviewers_removed"], false);
+        // A policy GitHub lists without a type is a branch policy.
+        assert_eq!(result["deployment_branch"], json!({"name": "main"}));
         assert_eq!(
-            environment_payload(&[], None, Some(&custom))["deployment_branch_policy"],
-            custom["deployment_branch_policy"]
+            requests(&project)
+                .iter()
+                .filter(|request| *request == "PUT repos/socketry/example/environments/crates-io")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn keeps_the_required_reviewers_when_the_branch_policy_is_not_confirmed() {
+        let mut environment = Environment::new();
+        let left = "so it was left with its required reviewers. Delete its other deployment branch and tag policies at https://github.com/socketry/example/settings/environments so that it deploys only from main, then run cargo:setup:github:apply again";
+        for (saved_policy, policies, expected) in [
+            (
+                json!({"protected_branches": true, "custom_branch_policies": false}),
+                main_branch_policy(),
+                format!(
+                    "environment crates-io in socketry/example does not deploy only from selected branches (GitHub reports {{\"custom_branch_policies\":false,\"protected_branches\":true}}), {left}"
+                ),
+            ),
+            (
+                JsonValue::Null,
+                main_branch_policy(),
+                format!(
+                    "environment crates-io in socketry/example does not deploy only from selected branches (GitHub reports null), {left}"
+                ),
+            ),
+            (
+                json!({"protected_branches": false, "custom_branch_policies": true, "extra": true}),
+                main_branch_policy(),
+                "does not deploy only from selected branches".to_owned(),
+            ),
+            (
+                custom_policy(),
+                json!({"branch_policies": [
+                    {"name": "main", "type": "branch"},
+                    {"name": "release", "type": "branch"}
+                ]}),
+                format!(
+                    "environment crates-io in socketry/example also deploys from branch release, {left}"
+                ),
+            ),
+            (
+                custom_policy(),
+                json!({"branch_policies": [
+                    {"name": "main", "type": "branch"},
+                    {"name": "main", "type": "tag"}
+                ]}),
+                format!(
+                    "environment crates-io in socketry/example also deploys from tag main, {left}"
+                ),
+            ),
+            (
+                custom_policy(),
+                json!({"branch_policies": [{"name": "v*", "type": "tag"}, {}]}),
+                format!(
+                    "environment crates-io in socketry/example also deploys from tag v*, branch , {left}"
+                ),
+            ),
+            (
+                custom_policy(),
+                json!({"total_count": 0, "branch_policies": []}),
+                format!(
+                    "environment crates-io in socketry/example has no main branch policy, {left}"
+                ),
+            ),
+            (
+                custom_policy(),
+                json!({}),
+                "GitHub returned an invalid deployment branch policies response".to_owned(),
+            ),
+        ] {
+            let mut fixtures = existing_environment_fixtures();
+            fixtures[3] = (
+                "environment-2.json",
+                environment_with_reviewers(saved_policy),
+            );
+            fixtures[4] = ("branch-policies-2.json", policies);
+            let project = setup_project(&mut environment, &fixtures);
+
+            let error = apply_example(&project, None).unwrap_err().to_string();
+            assert!(error.contains(&expected), "{error}");
+            // The reviewers were kept by the only environment update, and nothing
+            // after the read-back was requested.
+            assert_eq!(
+                requested(&project, "environment-update-1.json"),
+                kept_reviewers_update(5)
+            );
+            assert!(!project.root().join("environment-update-2.json").exists());
+            let requests = requests(&project);
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(
+                        |request| *request == "PUT repos/socketry/example/environments/crates-io"
+                    )
+                    .count(),
+                1
+            );
+            assert!(
+                !requests
+                    .iter()
+                    .any(|request| request.contains("fork-pr-contributor-approval")),
+                "{requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fails_when_github_keeps_the_required_reviewers_after_removing_them() {
+        let mut environment = Environment::new();
+        let mut fixtures = existing_environment_fixtures();
+        fixtures[5] = (
+            "environment-3.json",
+            environment_with_reviewers(custom_policy()),
+        );
+        let project = setup_project(&mut environment, &fixtures);
+
+        let error = apply_example(&project, None).unwrap_err().to_string();
+        assert!(
+            error.contains("GitHub kept the required reviewers of environment crates-io after they were removed; remove them in the environment's settings"),
+            "{error}"
+        );
+        assert_eq!(
+            requested(&project, "environment-update-2.json")["reviewers"],
+            JsonValue::Null
+        );
+        assert!(
+            requested(&project, "environment-update-2.json")
+                .as_object()
+                .unwrap()
+                .contains_key("reviewers")
+        );
+        assert_eq!(
+            requests(&project).last().unwrap(),
+            "GET repos/socketry/example/environments/crates-io"
         );
     }
 
@@ -2235,7 +2191,6 @@ esac
                 "main",
                 Some(1),
                 &["check".to_owned()],
-                &explicit_reviewers(&["User:123"]),
                 None,
                 "crates-io",
             )
@@ -2258,8 +2213,8 @@ esac
             "refs/heads/main"
         );
         assert_eq!(
-            branch["rules"][1]["parameters"]["required_status_checks"][0]["context"],
-            "test"
+            branch["rules"][1]["parameters"]["required_status_checks"][0],
+            json!({"context": "test", "integration_id": 15368})
         );
         assert_eq!(
             branch["bypass_actors"],
@@ -2279,244 +2234,5 @@ esac
             json!([{"type": "deletion"}, {"type": "update"}])
         );
         assert_eq!(tag["bypass_actors"], json!([]));
-    }
-
-    #[test]
-    fn checks_reviewer_team_access_before_changing_anything() {
-        let mut environment = Environment::new();
-        let project = Project::new();
-        project.single_package("fixture", "1.2.3");
-        project.cargo_proxy(&mut environment, None);
-        with_fake_gh(
-            &project,
-            &mut environment,
-            r#"#!/bin/sh
-printf '%s\n' "$3 $4" >> requests.log
-case "$3 $4" in
-  'GET orgs/socketry/teams/releasers/repos/socketry/example') ;;
-  'GET orgs/socketry/teams/managers/repos/socketry/example'|'GET orgs/socketry/teams/owners/repos/socketry/example')
-    printf '%s' '{"message":"Not Found","status":"404"}'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
-  'GET orgs/socketry/teams/denied/repos/socketry/example') echo 'gh: Forbidden (HTTP 403)' >&2; exit 1 ;;
-  *) echo unexpected-request >&2; exit 1 ;;
-esac
-"#,
-        );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        let reviewers = ReviewerSet {
-            configured: vec![
-                "socketry/managers".to_owned(),
-                "socketry/releasers".to_owned(),
-                "socketry/owners".to_owned(),
-                "ioquatix".to_owned(),
-                "Team:9".to_owned(),
-            ],
-            resolved: vec![
-                "Team:1".to_owned(),
-                "Team:2".to_owned(),
-                "Team:3".to_owned(),
-                "User:4".to_owned(),
-                "Team:9".to_owned(),
-            ],
-        };
-        assert_eq!(
-            teams_without_access(&project.context(), &repository, &reviewers).unwrap(),
-            ["socketry/managers", "socketry/owners"]
-        );
-
-        std::fs::remove_file(project.root().join("requests.log")).unwrap();
-        let error = apply_setup(
-            &project.context(),
-            &repository,
-            "main",
-            Some(0),
-            &["check".to_owned()],
-            &reviewers,
-            None,
-            "crates-io",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains(
-                "team(s) socketry/managers, socketry/owners cannot access socketry/example"
-            ),
-            "{error}"
-        );
-        assert!(error.contains("Nothing was changed"), "{error}");
-        assert!(
-            error.contains("\n  gh api --method PUT orgs/socketry/teams/managers/repos/socketry/example -f permission=maintain\n  gh api --method PUT orgs/socketry/teams/owners/repos/socketry/example -f permission=maintain"),
-            "{error}"
-        );
-        // Only the access checks ran: no ruleset, environment, or fork approval request was made.
-        let requests = std::fs::read_to_string(project.root().join("requests.log")).unwrap();
-        assert!(
-            requests
-                .lines()
-                .all(|request| request.starts_with("GET orgs/socketry/teams/")),
-            "{requests}"
-        );
-
-        let denied = ReviewerSet {
-            configured: vec!["socketry/denied".to_owned()],
-            resolved: vec!["Team:5".to_owned()],
-        };
-        assert!(
-            teams_without_access(&project.context(), &repository, &denied)
-                .unwrap_err()
-                .to_string()
-                .contains("Forbidden (HTTP 403)")
-        );
-    }
-
-    #[test]
-    fn verifies_that_github_kept_every_requested_reviewer() {
-        let mut environment = Environment::new();
-        let project = Project::new();
-        with_fake_gh(
-            &project,
-            &mut environment,
-            r#"#!/bin/sh
-case "$3 $4" in
-  'GET repos/socketry/example/environments/crates-io')
-    printf '%s' '{"protection_rules":[
-      {"type":"wait_timer","wait_timer":5},
-      {"type":"required_reviewers"},
-      {"type":"required_reviewers","reviewers":[
-        {"type":"User","reviewer":{"id":7}},
-        {},
-        {"type":7},
-        {"type":"Team"},
-        {"type":"Team","reviewer":{}},
-        {"type":"Team","reviewer":{"id":"not numeric"}}
-      ]}
-    ]}' ;;
-  'GET repos/socketry/example/environments/empty') printf '%s' '{}' ;;
-  *) echo unexpected-request >&2; exit 1 ;;
-esac
-"#,
-        );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        let context = project.context();
-        let reviewers = ReviewerSet {
-            configured: vec![
-                "socketry/managers".to_owned(),
-                "alice".to_owned(),
-                "User:7".to_owned(),
-            ],
-            resolved: vec![
-                "Team:1".to_owned(),
-                "User:8".to_owned(),
-                "User:7".to_owned(),
-            ],
-        };
-
-        let kept = environment_payload(&["User:7".to_owned()], None, None);
-        verify_environment_reviewers(&context, &repository, "crates-io", &kept, &reviewers)
-            .unwrap();
-
-        let requested = environment_payload(&reviewers.resolved, None, None);
-        let error = verify_environment_reviewers(
-            &context,
-            &repository,
-            "crates-io",
-            &requested,
-            &reviewers,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("environment crates-io in socketry/example without required reviewer(s) Team:1 (socketry/managers), User:8"),
-            "{error}"
-        );
-        assert!(
-            error.contains("\n  gh api --method PUT orgs/socketry/teams/managers/repos/socketry/example -f permission=maintain\n"),
-            "{error}"
-        );
-        assert!(
-            error.contains("add each missing user as a collaborator"),
-            "{error}"
-        );
-
-        let team_only = ReviewerSet {
-            configured: vec!["socketry/managers".to_owned()],
-            resolved: vec!["Team:1".to_owned()],
-        };
-        let requested = environment_payload(&team_only.resolved, None, None);
-        let error =
-            verify_environment_reviewers(&context, &repository, "empty", &requested, &team_only)
-                .unwrap_err()
-                .to_string();
-        assert!(error.contains("Team:1 (socketry/managers)"), "{error}");
-        assert!(!error.contains("collaborator"), "{error}");
-
-        // Without requested reviewers there is nothing to verify, and GitHub is not asked.
-        verify_environment_reviewers(&context, &repository, "unrequested", &json!({}), &team_only)
-            .unwrap();
-    }
-
-    #[test]
-    fn apply_setup_fails_after_saving_when_github_drops_a_reviewer() {
-        let mut environment = Environment::new();
-        let project = Project::new();
-        project.single_package("fixture", "1.2.3");
-        project.cargo_proxy(&mut environment, None);
-        with_fake_gh(
-            &project,
-            &mut environment,
-            r#"#!/bin/sh
-case "$3 $4" in
-  'GET orgs/socketry/teams/managers/repos/socketry/example') ;;
-  'GET repos/socketry/example/environments?per_page=100') printf '%s' '{"environments":[]}' ;;
-  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[]' ;;
-  'POST repos/socketry/example/rulesets') cat >/dev/null; printf '%s' '{}' ;;
-  'PUT repos/socketry/example/environments/crates-io') cat > requested-environment.json; printf '%s' '{}' ;;
-  'GET repos/socketry/example/environments/crates-io') printf '%s' '{"protection_rules":[]}' ;;
-  'GET repos/socketry/example/environments/crates-io/deployment-branch-policies?per_page=100') printf '%s' '{"branch_policies":[]}' ;;
-  'POST repos/socketry/example/environments/crates-io/deployment-branch-policies') cat >/dev/null; printf '%s' '{}' ;;
-  'GET repos/socketry/example/actions/permissions/fork-pr-contributor-approval') printf '%s' '{}' ;;
-  'PUT repos/socketry/example/actions/permissions/fork-pr-contributor-approval') cat >/dev/null ;;
-  'PATCH repos/socketry/example') cat >/dev/null; printf '%s' '{}' ;;
-  *) echo unexpected-request >&2; exit 1 ;;
-esac
-"#,
-        );
-        let repository = Repository {
-            owner: "socketry".to_owned(),
-            name: "example".to_owned(),
-        };
-        let reviewers = ReviewerSet {
-            configured: vec!["socketry/managers".to_owned()],
-            resolved: vec!["Team:1".to_owned()],
-        };
-        let error = apply_setup(
-            &project.context(),
-            &repository,
-            "main",
-            Some(0),
-            &["check".to_owned()],
-            &reviewers,
-            None,
-            "crates-io",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("without required reviewer(s) Team:1 (socketry/managers)"),
-            "{error}"
-        );
-        let environment_body: JsonValue = serde_json::from_slice(
-            &std::fs::read(project.root().join("requested-environment.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            environment_body["reviewers"],
-            json!([{"type": "Team", "id": 1}])
-        );
     }
 }

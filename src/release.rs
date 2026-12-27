@@ -12,7 +12,7 @@ use std::fs;
 
 use crate::version_support::Component;
 
-/// Bump the patch version, commit it with the release trailer, validate it, and open the release pull request.
+/// Bump the patch version, commit it, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:patch", text)]
 pub fn patch(
     context: &mut Context,
@@ -21,7 +21,7 @@ pub fn patch(
     start(context, Bump::Component(Component::Patch), &branch)
 }
 
-/// Bump the minor version, commit it with the release trailer, validate it, and open the release pull request.
+/// Bump the minor version, commit it, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:minor", text)]
 pub fn minor(
     context: &mut Context,
@@ -30,7 +30,7 @@ pub fn minor(
     start(context, Bump::Component(Component::Minor), &branch)
 }
 
-/// Bump the major version, commit it with the release trailer, validate it, and open the release pull request.
+/// Bump the major version, commit it, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:major", text)]
 pub fn major(
     context: &mut Context,
@@ -39,7 +39,7 @@ pub fn major(
     start(context, Bump::Component(Component::Major), &branch)
 }
 
-/// Set an explicit version, commit it with the release trailer, validate it, and open the release pull request. The current version is accepted for a first release that is not yet published or tagged.
+/// Set an explicit version greater than the current one, commit it, validate it, and open the release pull request.
 #[bake::task(name = "cargo:release:bump", text)]
 pub fn bump(
     context: &mut Context,
@@ -79,9 +79,9 @@ impl Bump {
 }
 
 /// Prepare a release from a clean checkout of `base`: a `release-{tag}` branch
-/// with one commit carrying the `Release: {tag}` trailer, validated by
-/// `prepare`, pushed, and opened as a pull request whose body ends with the
-/// same trailer so a squash merge configured to use the body keeps it.
+/// with one commit that raises the workspace version, validated by `prepare`,
+/// pushed, and opened as a pull request whose body holds the release notes.
+/// Merging it is the decision to publish.
 fn start(context: &mut Context, bump: Bump, base: &str) -> Result<ReleasePullRequest> {
     crate::github::validate_branch(base)?;
     let status = run(
@@ -121,26 +121,9 @@ fn open_pull_request(
     let version = new_version(bumped)?;
     let tag = crate::release_tag(context, &version)?;
     let branch = format!("release-{tag}");
-    // A first release of the version already in the manifests changes no version, so it is not described as a bump.
-    let subject = if bumped.get("previous_version") == bumped.get("version") {
-        format!("Release version {version}.")
-    } else {
-        bump.subject()
-    };
-    let trailer = format!("Release: {tag}");
+    let subject = bump.subject();
     run(context, "git", &["switch", "--create", &branch])?;
-    run(
-        context,
-        "git",
-        &[
-            "commit",
-            "--all",
-            "--message",
-            &subject,
-            "--message",
-            &trailer,
-        ],
-    )?;
+    run(context, "git", &["commit", "--all", "--message", &subject])?;
 
     let prepared = package(context, &version).map_err(|error| {
         Error::new(format!(
@@ -148,7 +131,7 @@ fn open_pull_request(
         ))
     })?;
 
-    let body = format!("{}\n\n{trailer}\n", prepared.notes.trim());
+    let body = format!("{}\n", prepared.notes.trim());
     run(
         context,
         "git",
@@ -166,7 +149,7 @@ fn open_pull_request(
 
     Ok(ReleasePullRequest {
         next: format!(
-            "Review and merge the pull request, keeping the {trailer} trailer on the merged commit, then approve the publishing environment deployment."
+            "Review and merge the pull request. Merging it publishes {tag}: the publish workflow then tags the merged commit and creates its GitHub Release."
         ),
         version,
         tag,
@@ -239,7 +222,7 @@ pub(crate) fn prepare(context: &Context, version: &str) -> Result<Value> {
         "tag": prepared.tag,
         "packages": prepared.packages,
         "status": "ready for a release pull request",
-        "next": format!("Commit the reviewed release changes with a Release: {} Git trailer, then open a pull request. Preserve that trailer on the final merged commit to request publishing after the crates-io environment approval.", prepared.tag),
+        "next": format!("Commit the reviewed release changes and open a pull request; merging it publishes {}.", prepared.tag),
     }))
 }
 
@@ -587,14 +570,8 @@ mod tests {
 
                 let root = fixture.project.root();
                 assert_eq!(git(root, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
-                assert_eq!(git(root, &["log", "-1", "--format=%s"]), subject);
-                assert_eq!(
-                    git(
-                        root,
-                        &["log", "-1", "--format=%(trailers:key=Release,valueonly)"]
-                    ),
-                    tag
-                );
+                // The commit message is the subject alone: raising the version makes it a release.
+                assert_eq!(git(root, &["log", "-1", "--format=%B"]), subject);
                 assert_eq!(
                     git(root, &["status", "--porcelain", "--untracked-files=no"]),
                     ""
@@ -621,9 +598,7 @@ mod tests {
                     "{gh_arguments}"
                 );
                 assert!(
-                    gh_arguments.contains(&format!(
-                        "--title\n{subject}\n--body\n- A change.\n\nRelease: {tag}\n"
-                    )),
+                    gh_arguments.contains(&format!("--title\n{subject}\n--body\n- A change.\n")),
                     "{gh_arguments}"
                 );
             }
@@ -728,109 +703,19 @@ mod tests {
         }
 
         #[test]
-        fn releases_the_current_version_when_it_is_not_yet_published_or_tagged() {
+        fn refuses_to_release_the_current_version_without_raising_it() {
             let mut environment = Environment::new();
             let fixture = Fixture::new(&mut environment);
-            let root = fixture.project.root();
-            // A new crate: its first version is already in the manifest and has no release notes heading yet.
-            std::fs::write(
-                root.join("releases.md"),
-                "# Releases\n\n## Unreleased\n\n- First release.\n",
-            )
-            .unwrap();
-            git(
-                root,
-                &[
-                    "commit",
-                    "--quiet",
-                    "--all",
-                    "--message",
-                    "Prepare the first release.",
-                ],
-            );
-            let (api, server) =
-                crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
-            environment.set("BAKE_TEST_CRATES_IO_API", &api);
-
-            let result = super::super::bump(
-                &mut fixture.context(),
-                "1.2.3".to_owned(),
-                "main".to_owned(),
-            )
-            .unwrap();
-            server.join().unwrap();
-            assert_eq!(
-                (result.version.as_str(), result.tag.as_str()),
-                ("1.2.3", "v1.2.3")
-            );
-            assert_eq!(
-                git(root, &["log", "-1", "--format=%s"]),
-                "Release version 1.2.3."
-            );
-            assert_eq!(
-                git(
-                    root,
-                    &["log", "-1", "--format=%(trailers:key=Release,valueonly)"]
-                ),
-                "v1.2.3"
-            );
-            assert!(
-                std::fs::read_to_string(root.join("releases.md"))
-                    .unwrap()
-                    .contains("## v1.2.3\n\n- First release.")
-            );
-            assert!(
-                fixture
-                    .gh_arguments()
-                    .contains("--title\nRelease version 1.2.3.\n")
-            );
-        }
-
-        #[test]
-        fn refuses_the_current_version_once_it_is_tagged_or_published() {
-            let mut environment = Environment::new();
-            let fixture = Fixture::new(&mut environment);
-            let root = fixture.project.root();
-            git(root, &["tag", "v1.2.3"]);
-            fixture.project.write("src/lib.rs", "// changed\n");
-            git(
-                root,
-                &[
-                    "commit",
-                    "--quiet",
-                    "--all",
-                    "--message",
-                    "Change the library.",
-                ],
-            );
             let error = super::super::bump(
                 &mut fixture.context(),
                 "1.2.3".to_owned(),
                 "main".to_owned(),
             )
             .unwrap_err();
-            assert!(
-                error.to_string().contains("already tagged as v1.2.3"),
-                "{error}"
-            );
-
-            let fixture = Fixture::new(&mut environment);
-            let (api, server) = crate::crates_io::tests::mock_server(vec![(
-                200,
-                r#"{"versions":[{"num":"1.2.3"}]}"#,
-            )]);
-            environment.set("BAKE_TEST_CRATES_IO_API", &api);
-            let error = super::super::bump(
-                &mut fixture.context(),
-                "1.2.3".to_owned(),
-                "main".to_owned(),
-            )
-            .unwrap_err();
-            server.join().unwrap();
             assert!(
                 error
                     .to_string()
-                    .contains("fixture 1.2.3 is already published"),
+                    .contains("must be greater than the current workspace version 1.2.3"),
                 "{error}"
             );
             assert_eq!(
@@ -840,6 +725,7 @@ mod tests {
                 ),
                 "main"
             );
+            assert_eq!(fixture.gh_arguments(), "");
         }
 
         #[test]

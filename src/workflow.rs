@@ -7,37 +7,35 @@ use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use toml_edit::{DocumentMut, Item};
 
 use crate::cargo_support::{WorkspacePackage, run_cargo_arguments, workspace_packages};
+use crate::crates_io::Status;
 use crate::version_support::{Version, workspace_version};
 
-/// Detect an explicit release trailer and validate the checked-out release candidate.
+/// Detect whether the checked-out commit raises the workspace version, which makes it a release, and validate the release.
+///
+/// The version is compared with `--base`, by default the checked-out commit's first parent: the target branch for a pull request's merge candidate, the change ahead of it in a merge queue, or the previous commit on the branch for a merged commit. A commit with no parent, or whose base has none of the packages, is compared with 0.0.0, so a new code base's 0.0.0 is never a release. A lower version fails, and an unchanged one is not a release. A release needs a `releases.md` heading for its tag and the notes generated from the branch's history, and its tag may already exist only at `--sha`, the commit it will name. Writes the `release` and `version` GitHub outputs.
 #[bake::task(name = "cargo:release:detect")]
-pub fn detect_release(context: &mut Context, base: String, sha: String) -> Result<Value> {
-    if sha.is_empty() || sha.chars().any(char::is_control) {
-        return Err(Error::new("release commit must be a nonempty Git revision"));
-    }
-
-    let Some(tag) = release_trailer(context, &sha)? else {
-        return append_release_outputs(false, "", append_github_output);
+pub fn detect_release(
+    context: &mut Context,
+    #[bake(default = "")] base: String,
+    sha: String,
+) -> Result<Value> {
+    validate_revision(&sha)?;
+    let base = if base.is_empty() {
+        first_parent(context, "HEAD")?
+    } else {
+        validate_revision(&base)?;
+        Some(commit_id(context, &base)?)
     };
     let current = workspace_version(context)?;
-    let version = current.to_string();
-    let expected_tag = crate::release_tag(context, &version)?;
-    if tag != expected_tag {
-        return Err(Error::new(format!(
-            "Release trailer must be 'Release: {expected_tag}' to match the workspace version; found {tag:?}"
-        )));
-    }
-    if let Some(previous) = previous_versions(context, &base)? {
-        let previous = Version::parse(&previous)?;
-        if current < previous {
-            return Err(Error::new(format!(
-                "workspace version {current} is lower than previous version {previous}"
-            )));
-        }
-    }
+    let Some(version) = raised_version(context, current, base.as_deref())? else {
+        return append_release_outputs(false, "", append_github_output);
+    };
+    let version = version.to_string();
+    let tag = crate::release_tag(context, &version)?;
 
     if !crate::release::contains_release_heading(
         &std::fs::read_to_string(context.root().join("releases.md"))
@@ -45,16 +43,12 @@ pub fn detect_release(context: &mut Context, base: String, sha: String) -> Resul
         &tag,
     ) {
         return Err(Error::new(format!(
-            "releases.md must contain a '## {tag}' heading"
+            "the workspace version rises to {version}, so releases.md must contain a '## {tag}' heading"
         )));
     }
 
-    let reference = format!("refs/tags/{tag}");
-    let output = context
-        .command("git")
-        .args(["rev-list", "-n", "1", reference.as_str()])
-        .output()?;
-    if output.status.success() && String::from_utf8_lossy(&output.stdout).trim() != sha {
+    let sha = commit_id(context, &sha)?;
+    if tagged_commit(context, &tag)?.is_some_and(|tagged| tagged != sha) {
         return Err(Error::new(format!(
             "tag {tag} already exists at a different commit"
         )));
@@ -77,35 +71,135 @@ pub fn detect_release(context: &mut Context, base: String, sha: String) -> Resul
     append_release_outputs(true, &version, append_github_output)
 }
 
-pub(crate) fn release_trailer(context: &Context, sha: &str) -> Result<Option<String>> {
-    // Inspect exactly this commit, never an ancestor or a matching line in prose.
-    // `format:` avoids adding a newline: no trailer and an empty trailer stay distinct.
-    let output = context
+/// `current` when it is higher than the shared version at `base`, or than 0.0.0 when there is no base or the base has none of the packages; `None` when it is unchanged. A lower version is an error.
+fn raised_version(
+    context: &Context,
+    current: Version,
+    base: Option<&str>,
+) -> Result<Option<Version>> {
+    let previous = match base {
+        Some(base) => previous_versions(context, base)?
+            .map(|previous| Version::parse(&previous))
+            .transpose()?,
+        None => None,
+    }
+    .unwrap_or(Version::ZERO);
+    if current < previous {
+        return Err(Error::new(format!(
+            "workspace version {current} is lower than previous version {previous}"
+        )));
+    }
+    Ok((current > previous).then_some(current))
+}
+
+/// The version that commit `sha` releases: its shared workspace version, when that is higher than its first parent's.
+pub(crate) fn release_commit_version(context: &Context, sha: &str) -> Result<Option<Version>> {
+    let Some(version) = previous_versions(context, sha)? else {
+        return Ok(None);
+    };
+    let parent = first_parent(context, sha)?;
+    raised_version(context, Version::parse(&version)?, parent.as_deref())
+}
+
+/// A revision passed to Git, which must not be read as an option.
+fn validate_revision(revision: &str) -> Result<()> {
+    if revision.is_empty() || revision.starts_with('-') || revision.chars().any(char::is_control) {
+        return Err(Error::new(format!(
+            "revision {revision:?} must be a nonempty Git revision that does not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// A full commit ID, as GitHub reports it, so that the checks name exactly one commit.
+pub(crate) fn validate_commit_id(sha: &str) -> Result<()> {
+    if matches!(sha.len(), 40 | 64)
+        && sha
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "release commit {sha:?} must be a full lower-case commit ID"
+        )))
+    }
+}
+
+fn git(context: &Context, arguments: &[&str]) -> Result<Output> {
+    context
         .command("git")
-        .args([
-            "show",
-            "--no-patch",
-            "--format=format:%(trailers:key=Release,valueonly,unfold)",
-            "--end-of-options",
-            &format!("{sha}^{{commit}}"),
-            "--",
-        ])
-        .output()?;
+        .args(arguments)
+        .output()
+        .map_err(|error| Error::new(format!("could not run git: {error}")))
+}
+
+/// Resolve a revision with `git rev-parse --verify --quiet`: `Some` when it names an object, `None` when it names none.
+fn resolve(context: &Context, revision: &str) -> Result<Option<String>> {
+    let output = git(context, &["rev-parse", "--verify", "--quiet", revision])?;
+    match output.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(Error::new(format!(
+            "could not resolve {revision}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+fn commit_id(context: &Context, revision: &str) -> Result<String> {
+    resolve(context, &format!("{revision}^{{commit}}"))?
+        .ok_or_else(|| Error::new(format!("{revision} is not a commit")))
+}
+
+/// The first parent of `revision`, or `None` for a root commit. A shallow clone is refused: it can lack the parent, which would make any commit look like a code base's first release.
+fn first_parent(context: &Context, revision: &str) -> Result<Option<String>> {
+    let shallow = git(context, &["rev-parse", "--is-shallow-repository"])?;
+    if !shallow.status.success() {
+        return Err(Error::new(format!(
+            "could not check whether the clone is shallow: {}",
+            String::from_utf8_lossy(&shallow.stderr).trim()
+        )));
+    }
+    if String::from_utf8_lossy(&shallow.stdout).trim() == "true" {
+        return Err(Error::new(format!(
+            "the clone is shallow, so the parent of {revision} may be missing and it could look like a first release; fetch the whole history with `git fetch --unshallow`, or check out with `fetch-depth: 0`"
+        )));
+    }
+    resolve(context, &format!("{revision}^1^{{commit}}"))
+}
+
+/// The commit that a release tag names, or `None` when the tag does not exist.
+pub(crate) fn tagged_commit(context: &Context, tag: &str) -> Result<Option<String>> {
+    resolve(context, &format!("refs/tags/{tag}^{{commit}}"))
+}
+
+/// Require `sha` on the first-parent history of `remote`, the branch as fetched: the commits merged to the branch, never one only reachable through a merged branch.
+pub(crate) fn require_first_parent(
+    context: &Context,
+    sha: &str,
+    remote: &str,
+    branch: &str,
+) -> Result<()> {
+    let output = git(context, &["rev-list", "--first-parent", remote])?;
     if !output.status.success() {
         return Err(Error::new(format!(
-            "could not read release commit {sha}: {}",
+            "could not read the history of {remote}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut trailers = text.lines();
-    let trailer = trailers.next();
-    if trailers.next().is_some() {
-        return Err(Error::new(
-            "release commit must contain exactly one Release trailer",
-        ));
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|commit| commit == sha)
+    {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "commit {sha} is not on the first-parent history of {branch}, so it was not merged to {branch}"
+        )))
     }
-    Ok(trailer.map(str::to_owned))
 }
 
 fn append_release_outputs(
@@ -119,21 +213,30 @@ fn append_release_outputs(
     Ok(json!({"release": changed, "version": version}))
 }
 
-/// Check whether any publishable workspace package still needs uploading.
-#[bake::task(name = "cargo:publish:pending")]
-pub fn pending_packages(context: &mut Context, version: String) -> Result<Value> {
-    let (pending, _) = publication_state(context, &version)?;
-    let names: Vec<_> = pending
-        .iter()
-        .map(|package| package.name.as_str())
-        .collect();
-    let has_packages = !pending.is_empty();
+/// Check, before anything is published, that the checked-out commit `--sha` can be released from `--branch` and tagged by the workflow's token.
+///
+/// The commit must be on the branch's first-parent history, fetched again now, and raise the workspace version to `--version`. Unless its tag already names it, its `.github/workflows` must match the branch tip's, because GitHub refuses the workflow's token a tag on a commit whose workflow files differ; the error gives the commands to tag it by hand. Every package still to publish must already be on crates.io, because trusted publishing cannot create a crate; the error says to run `cargo:bootstrap`. Writes the `has_packages` GitHub output.
+#[bake::task(name = "cargo:release:check")]
+pub fn check_release(
+    context: &mut Context,
+    version: String,
+    sha: String,
+    #[bake(default = "main")] branch: String,
+) -> Result<Value> {
+    let checked = check(context, &version, &sha, &branch)?;
+    checked.require_registered(&sha)?;
+    let has_packages = !checked.state.pending.is_empty();
     append_github_output("has_packages", if has_packages { "true" } else { "false" })?;
 
-    Ok(json!({"has_packages": has_packages, "packages": names}))
+    Ok(json!({
+        "tag": checked.tag,
+        "tagged": checked.tagged,
+        "has_packages": has_packages,
+        "packages": names(&checked.state.pending),
+    }))
 }
 
-/// Publish remaining workspace packages, create the release tag, and sync the GitHub Release.
+/// Publish remaining workspace packages, create the release tag, and sync the GitHub Release, after the checks of `cargo:release:check`.
 ///
 /// With `--dry`, report what it would do without publishing, tagging, or
 /// changing the GitHub Release: the same report, marked `dry`, with the
@@ -143,60 +246,219 @@ pub fn publish_release(
     context: &mut Context,
     version: String,
     sha: String,
+    #[bake(default = "main")] branch: String,
     #[bake(default = false)] dry: bool,
 ) -> Result<Publication> {
-    if sha.is_empty() || sha.chars().any(char::is_control) {
-        return Err(Error::new("release commit must be a nonempty Git revision"));
-    }
-
-    let tag = crate::release_tag(context, &version)?;
-    let (pending, published) = publication_state(context, &version)?;
-    let names = |packages: &[WorkspacePackage]| -> Vec<String> {
-        packages
-            .iter()
-            .map(|package| package.name.clone())
-            .collect()
-    };
+    let checked = check(context, &version, &sha, &branch)?;
+    checked.require_registered(&sha)?;
     if dry {
         return Ok(Publication {
             dry: true,
-            tag,
-            published: names(&pending),
-            already_published: names(&published),
+            tag: checked.tag,
+            published: names(&checked.state.pending),
+            already_published: names(&checked.state.published),
             github_release: None,
         });
     }
-    let mut published_packages = Vec::new();
-    if !pending.is_empty() {
-        let mut arguments = vec![
-            "publish".to_owned(),
-            "--workspace".to_owned(),
-            "--locked".to_owned(),
-        ];
-        for package in &published {
-            arguments.extend(["--exclude".to_owned(), package.name.clone()]);
-        }
-        run_cargo_arguments(context, &arguments)?;
-        published_packages = names(&pending);
-        tracing::info!(packages = ?published_packages, version, "Published to crates.io");
-    }
+    let published_packages = upload(context, &checked.state, &version)?;
 
-    create_release_tag(context, &tag, &sha)?;
-    tracing::info!(tag, sha, "Pushed the release tag");
+    if !checked.tagged {
+        create_release_tag(context, &checked.tag, &sha)?;
+        tracing::info!(tag = checked.tag, sha, "Pushed the release tag");
+    }
     let url = crate::releases::github::release(
         context,
-        tag.clone(),
+        checked.tag.clone(),
         PathBuf::from("releases.md"),
         false,
     )?;
 
     Ok(Publication {
         dry: false,
-        tag,
+        tag: checked.tag,
         published: published_packages,
-        already_published: names(&published),
+        already_published: names(&checked.state.published),
         github_release: Some(url),
     })
+}
+
+/// Publish the packages of a release that includes a package not yet on crates.io, using an owner's token, then register the trusted publisher of each new package.
+///
+/// Called by `cargo:bootstrap`, from a checkout of the merged release commit, after the same checks as `cargo:release:check` except that new packages are allowed. Every package still to publish is uploaded, in dependency order, because a new package may depend on the new version of one that already exists. Only new packages get a trusted publisher: those already on crates.io keep theirs.
+pub(crate) fn bootstrap_release(
+    context: &Context,
+    branch: &str,
+    workflow: &str,
+    environment: &str,
+) -> Result<Value> {
+    let version = workspace_version(context)?.to_string();
+    let sha = commit_id(context, "HEAD")?;
+    let checked = check(context, &version, &sha, branch)?;
+    let start = format!("gh workflow run {workflow} --ref {branch} -f sha={sha}");
+    if checked.state.new.is_empty() {
+        return Err(Error::new(format!(
+            "every package of {} is already on crates.io, so the publish workflow can release it: start its publish run with `{start}`, or re-run the failed one. When its crates.io authentication fails, register the missing trusted publisher with `cargo bake cargo:trusted-publishing:configure PACKAGE` and an owner's token",
+            checked.tag
+        )));
+    }
+    let repository = crate::github::Repository::from_origin(context)?;
+    for package in &checked.state.new {
+        crate::crates_io::validate_trusted_publisher_inputs(package, workflow, environment)?;
+    }
+    let published = upload(context, &checked.state, &version).map_err(|error| {
+        Error::new(format!(
+            "crates.io publication failed: {error}; packages uploaded before the failure stay published. Once the cause is fixed, run `cargo bake cargo:bootstrap` again while a new package is still missing; register each new package that was uploaded, of {}, with `cargo bake cargo:trusted-publishing:configure PACKAGE`",
+            checked.state.new.join(", ")
+        ))
+    })?;
+
+    let mut publishers = Vec::new();
+    for package in &checked.state.new {
+        let configuration =
+            crate::crates_io::configure_trusted_publisher(package, &repository, workflow, environment)
+                .map_err(|error| {
+                    Error::new(format!(
+                        "{package} was published, but trusted publisher setup failed: {error}; run `cargo bake cargo:trusted-publishing:configure {package}`, then start the publish run with `{start}`"
+                    ))
+                })?;
+        publishers.push(configuration);
+    }
+
+    Ok(json!({
+        "tag": checked.tag,
+        "published": published,
+        "trusted_publishers": publishers,
+        "trusted_publishing_only": false,
+        "next": format!(
+            "Start the publish run with `{start}`, or re-run its failed run: it finds nothing left to publish, tags {} and creates its GitHub Release. When it has, run cargo:trusted-publishing:require PACKAGE --required true for {}.",
+            checked.tag,
+            checked.state.new.join(", ")
+        ),
+    }))
+}
+
+/// Upload the pending packages with `cargo publish --workspace`, which orders them by their dependencies, and name them.
+fn upload(context: &Context, state: &PublicationState, version: &str) -> Result<Vec<String>> {
+    if state.pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut arguments = vec![
+        "publish".to_owned(),
+        "--workspace".to_owned(),
+        "--locked".to_owned(),
+    ];
+    for package in &state.published {
+        arguments.extend(["--exclude".to_owned(), package.name.clone()]);
+    }
+    run_cargo_arguments(context, &arguments)?;
+    let published = names(&state.pending);
+    tracing::info!(packages = ?published, version, "Published to crates.io");
+    Ok(published)
+}
+
+fn names(packages: &[WorkspacePackage]) -> Vec<String> {
+    packages
+        .iter()
+        .map(|package| package.name.clone())
+        .collect()
+}
+
+/// What the release checks found.
+struct Checked {
+    tag: String,
+    /// Whether the tag already names the release commit, so it is not pushed again.
+    tagged: bool,
+    state: PublicationState,
+}
+
+impl Checked {
+    /// Fail before anything is published when a package is not yet on crates.io, which trusted publishing cannot create.
+    fn require_registered(&self, sha: &str) -> Result<()> {
+        if self.state.new.is_empty() {
+            return Ok(());
+        }
+        Err(Error::new(format!(
+            "{} not on crates.io yet, and trusted publishing cannot create a crate, so nothing was published. From a checkout of {sha} (`git fetch origin && git switch --detach {sha}`), run `cargo bake cargo:bootstrap` with a crates.io owner's token in CARGO_REGISTRY_TOKEN: it publishes this release's packages and registers this workflow as their trusted publisher. Then re-run this run, which tags {} and creates its GitHub Release.",
+            match self.state.new.as_slice() {
+                [package] => format!("{package} is"),
+                packages => format!("{} are", packages.join(", ")),
+            },
+            self.tag
+        )))
+    }
+}
+
+/// The checks shared by `cargo:release:check`, `cargo:release:publish`, and `cargo:bootstrap`, in the order that touches crates.io last.
+fn check(context: &Context, version: &str, sha: &str, branch: &str) -> Result<Checked> {
+    validate_commit_id(sha)?;
+    crate::github::validate_branch(branch)?;
+    let expected = Version::parse(version)?;
+    if expected == Version::ZERO {
+        return Err(Error::new(
+            "version 0.0.0 is where a new code base starts and is never released; release a higher version",
+        ));
+    }
+    let head = commit_id(context, "HEAD")?;
+    if head != sha {
+        return Err(Error::new(format!(
+            "the checked-out commit is {head}, not the release commit {sha}"
+        )));
+    }
+    let tag = crate::release_tag(context, version)?;
+
+    fetch_branch(context, branch)?;
+    let remote = format!("refs/remotes/origin/{branch}");
+    require_first_parent(context, sha, &remote, branch)?;
+    if release_commit_version(context, sha)? != Some(expected) {
+        return Err(Error::new(format!(
+            "commit {sha} does not raise the workspace version to {version}, so it is not the release commit for {tag}"
+        )));
+    }
+    let tagged = match tagged_commit(context, &tag)? {
+        Some(tagged) if tagged == sha => true,
+        Some(_) => {
+            return Err(Error::new(format!(
+                "tag {tag} already exists at a different commit"
+            )));
+        }
+        None => false,
+    };
+    if !tagged {
+        require_matching_workflows(context, sha, &remote, branch, &tag)?;
+    }
+
+    let state = publication_state(context, version)?;
+    Ok(Checked { tag, tagged, state })
+}
+
+/// GitHub refuses the workflow's token a tag on a commit whose workflow files differ from the default branch's (#59), so fail before publishing rather than leave a release published but untagged.
+fn require_matching_workflows(
+    context: &Context,
+    sha: &str,
+    remote: &str,
+    branch: &str,
+    tag: &str,
+) -> Result<()> {
+    let released = resolve(context, &format!("{sha}:.github/workflows"))?;
+    let tip = resolve(context, &format!("{remote}:.github/workflows"))?;
+    if released == tip {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "the workflow files of {sha} differ from those of {branch}'s tip, so GitHub would refuse the publish workflow's token the {tag} tag; stopped before publishing. Tag the commit yourself with `git tag -a {tag} {sha} -m \"Release {tag}\" && git push origin {tag}`, then re-run the publish run, which keeps a tag that names this commit; or re-run it once {branch}'s workflow files match this commit's again"
+    )))
+}
+
+/// Fetch the branch again, so that the checks see its tip as it is now rather than when the job started.
+fn fetch_branch(context: &Context, branch: &str) -> Result<()> {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let arguments = authenticated_arguments(
+        ["fetch", "--quiet", "--no-tags", "origin", refspec.as_str()]
+            .map(str::to_owned)
+            .to_vec(),
+        |name| std::env::var_os(name),
+    );
+    run_git_as(context, &arguments, &format!("fetch origin {branch}"))
 }
 
 /// What `cargo:release:publish` did, or with `--dry` would do.
@@ -241,10 +503,15 @@ impl fmt::Display for Publication {
     }
 }
 
-fn publication_state(
-    context: &Context,
-    version: &str,
-) -> Result<(Vec<WorkspacePackage>, Vec<WorkspacePackage>)> {
+/// The workspace packages whose version is still to be published, those already published, and the names of the pending ones that are not on crates.io at all.
+#[cfg_attr(test, derive(Debug))]
+struct PublicationState {
+    pending: Vec<WorkspacePackage>,
+    published: Vec<WorkspacePackage>,
+    new: Vec<String>,
+}
+
+fn publication_state(context: &Context, version: &str) -> Result<PublicationState> {
     let expected = Version::parse(version)?;
     let packages = workspace_packages(context)?;
     if packages.is_empty() {
@@ -261,24 +528,26 @@ fn publication_state(
         }
     }
 
-    let mut pending = Vec::new();
-    let mut published = Vec::new();
+    let mut state = PublicationState {
+        pending: Vec::new(),
+        published: Vec::new(),
+        new: Vec::new(),
+    };
     for package in packages {
-        if crate::crates_io::version_is_published(&package.name, version)? {
-            published.push(package);
-        } else {
-            pending.push(package);
+        match crate::crates_io::status(&package.name, version)? {
+            Status::Published => state.published.push(package),
+            Status::Unpublished => state.pending.push(package),
+            Status::Unregistered => {
+                state.new.push(package.name.clone());
+                state.pending.push(package);
+            }
         }
     }
 
-    Ok((pending, published))
+    Ok(state)
 }
 
 pub(crate) fn previous_versions(context: &Context, base: &str) -> Result<Option<String>> {
-    if base.is_empty() || base.bytes().all(|byte| byte == b'0') {
-        return Ok(None);
-    }
-
     let root = context
         .root()
         .canonicalize()
@@ -375,48 +644,41 @@ fn package_version(document: &DocumentMut, workspace_version: Option<&str>) -> O
 }
 
 fn create_release_tag(context: &Context, tag: &str, sha: &str) -> Result<()> {
-    let reference = format!("refs/tags/{tag}");
-    let output = context
-        .command("git")
-        .args(["rev-list", "-n", "1", reference.as_str()])
-        .output()?;
-    if output.status.success() {
-        if String::from_utf8_lossy(&output.stdout).trim() != sha {
-            return Err(Error::new(format!(
-                "tag {tag} already exists at a different commit"
-            )));
-        }
-    } else {
-        run_git(
-            context,
-            &[
-                "config".to_owned(),
-                "user.name".to_owned(),
-                "github-actions[bot]".to_owned(),
-            ],
-        )?;
-        run_git(
-            context,
-            &[
-                "config".to_owned(),
-                "user.email".to_owned(),
-                "41898282+github-actions[bot]@users.noreply.github.com".to_owned(),
-            ],
-        )?;
-        run_git(
-            context,
-            &[
-                "tag".to_owned(),
-                "-a".to_owned(),
-                tag.to_owned(),
-                sha.to_owned(),
-                "-m".to_owned(),
-                format!("Release {tag}"),
-            ],
-        )?;
-    }
+    run_git(
+        context,
+        &[
+            "config".to_owned(),
+            "user.name".to_owned(),
+            "github-actions[bot]".to_owned(),
+        ],
+    )?;
+    run_git(
+        context,
+        &[
+            "config".to_owned(),
+            "user.email".to_owned(),
+            "41898282+github-actions[bot]@users.noreply.github.com".to_owned(),
+        ],
+    )?;
+    run_git(
+        context,
+        &[
+            "tag".to_owned(),
+            "-a".to_owned(),
+            tag.to_owned(),
+            sha.to_owned(),
+            "-m".to_owned(),
+            format!("Release {tag}"),
+        ],
+    )?;
 
-    let arguments = push_arguments(&reference, |name| std::env::var_os(name));
+    let reference = format!("refs/tags/{tag}");
+    let arguments = authenticated_arguments(
+        ["push", "origin", reference.as_str()]
+            .map(str::to_owned)
+            .to_vec(),
+        |name| std::env::var_os(name),
+    );
     // Name the push without the credential configuration, which only adds noise.
     run_git_as(context, &arguments, &format!("push origin {reference}"))
         .map_err(|error| explain_tag_push_failure(error, tag, sha))
@@ -425,8 +687,10 @@ fn create_release_tag(context: &Context, tag: &str, sha: &str) -> Result<()> {
 /// Explain the one tag push failure the workflow cannot fix itself (#59):
 /// GitHub refuses a tag whose commit has workflow files that differ from the
 /// default branch's, because the Actions token never has the `workflows`
-/// permission. By then the packages are published, so the release is
-/// finished by pushing the tag with another credential and re-running.
+/// permission. The release checks fail before publishing when they differ,
+/// so this happens only when the branch's workflow files changed while the
+/// packages were being published. The release is finished by pushing the tag
+/// with another credential and re-running.
 fn explain_tag_push_failure(error: Error, tag: &str, sha: &str) -> Error {
     if !error.to_string().contains("workflows` permission")
         && !error.to_string().contains("workflows permission")
@@ -438,9 +702,9 @@ fn explain_tag_push_failure(error: Error, tag: &str, sha: &str) -> Error {
     ))
 }
 
-/// Push one reference. In GitHub Actions, generated workflows check out without persisting credentials, so a nonempty `GH_TOKEN` authenticates this push through a credential helper scoped to the workflow's GitHub server, which reads the token from the environment and keeps it out of command arguments. Elsewhere, the user's own git credentials apply.
-fn push_arguments(
-    reference: &str,
+/// Prefix a fetch or push with credentials. In GitHub Actions, generated workflows check out without persisting credentials, so a nonempty `GH_TOKEN` authenticates through a credential helper scoped to the workflow's GitHub server, which reads the token from the environment and keeps it out of command arguments. Elsewhere, the user's own git credentials apply.
+fn authenticated_arguments(
+    operation: Vec<String>,
     variable: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<String> {
     let mut arguments = Vec::new();
@@ -458,7 +722,7 @@ fn push_arguments(
             format!("credential.{server}.helper=!f() {{ test \"$1\" = get && echo username=x-access-token && echo \"password=$GH_TOKEN\"; }}; f"),
         ]);
     }
-    arguments.extend(["push".to_owned(), "origin".to_owned(), reference.to_owned()]);
+    arguments.extend(operation);
     arguments
 }
 
@@ -544,12 +808,20 @@ mod tests {
 
     fn git_ok(project: &Project, arguments: &[&str]) -> String {
         let output = git(project, arguments);
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
     fn initialize_git(project: &Project, remote: bool) -> String {
-        git_ok(project, &["init", "--quiet"]);
+        project.write(
+            ".gitignore",
+            "/bin/\n/origin.git/\n/cargo-arguments.log\n/github-output\n/gh-release-notes\n/target/\n",
+        );
+        git_ok(project, &["init", "--quiet", "--initial-branch", "main"]);
         git_ok(project, &["config", "user.name", "Test User"]);
         git_ok(project, &["config", "user.email", "test@example.com"]);
         git_ok(project, &["add", "-A"]);
@@ -557,27 +829,21 @@ mod tests {
 
         if remote {
             let origin = project.root().join("origin.git");
-            let output = Command::new("git")
-                .current_dir(project.root())
-                .args(["init", "--bare", "--quiet"])
-                .arg(&origin)
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            let output = Command::new("git")
-                .current_dir(project.root())
-                .args(["remote", "add", "origin"])
-                .arg(origin)
-                .output()
-                .unwrap();
-            assert!(output.status.success());
+            git_ok(
+                project,
+                &["init", "--bare", "--quiet", origin.to_str().unwrap()],
+            );
+            git_ok(
+                project,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
         }
 
         git_ok(project, &["rev-parse", "HEAD"])
     }
 
     fn commit(project: &Project) -> String {
-        commit_message(project, "Bump patch version.\n\nRelease: v1.2.3")
+        commit_message(project, "Bump patch version.")
     }
 
     fn commit_message(project: &Project, message: &str) -> String {
@@ -589,12 +855,93 @@ mod tests {
         git_ok(project, &["rev-parse", "HEAD"])
     }
 
+    fn push_main(project: &Project) {
+        git_ok(
+            project,
+            &[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                "HEAD:refs/heads/main",
+            ],
+        );
+    }
+
+    fn workspace_at(project: &Project, version: &str) {
+        project.write(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"{version}\"\nedition = \"2024\"\n"),
+        );
+        for name in ["alpha", "beta"] {
+            project.write(
+                format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion.workspace = true\nedition.workspace = true\n"),
+            );
+            project.write(format!("{name}/src/lib.rs"), "// fixture\n");
+        }
+    }
+
+    /// A checkout whose `origin/main` ends with the release commit that raises the `alpha` and `beta` workspace from 1.2.2 to 1.2.3, and the parent it raised it from.
+    struct Released {
+        project: Project,
+        parent: String,
+        sha: String,
+    }
+
+    fn released(environment: &mut Environment) -> Released {
+        let project = Project::new();
+        workspace_at(&project, "1.2.2");
+        project.write("releases.md", "# Releases\n");
+        prepare_workspace(&project, environment);
+        let parent = initialize_git(&project, true);
+        workspace_at(&project, "1.2.3");
+        prepare_notes(&project, "v1.2.3");
+        let sha = commit(&project);
+        push_main(&project);
+        environment.remove("GITHUB_OUTPUT");
+        environment.remove("GITHUB_ACTIONS");
+        Released {
+            project,
+            parent,
+            sha,
+        }
+    }
+
+    fn versions(published: &[&str]) -> (u16, &'static str) {
+        let body = format!(
+            r#"{{"versions":[{}]}}"#,
+            published
+                .iter()
+                .map(|version| format!(r#"{{"num":"{version}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        (200, Box::leak(body.into_boxed_str()))
+    }
+
     fn install_gh(project: &Project, environment: &mut Environment) {
         let notes = shell_quote(&project.root().join("gh-release-notes"));
         project.executable(
             "gh",
             &format!(
                 "#!/bin/sh\nif [ \"$1 $2\" = 'release view' ]; then echo 'release not found' >&2; exit 1; fi\nif [ \"$1 $2\" = 'release create' ]; then cat > {notes}; echo 'https://github.com/socketry/fixture/releases/tag/v1.2.3'; exit 0; fi\necho unexpected-gh-command >&2; exit 1\n"
+            ),
+        );
+        environment.prepend_path(&project.root().join("bin"));
+    }
+
+    /// Report the origin remote as a GitHub repository while fetching from and pushing to the local one.
+    fn github_origin(project: &Project, environment: &mut Environment) {
+        let real_git = std::env::split_paths(&environment.original("PATH").unwrap_or_default())
+            .map(|directory| directory.join("git"))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        project.executable(
+            "git",
+            &format!(
+                "#!/bin/sh\nif [ \"$1 $2 $3\" = 'remote get-url origin' ]; then echo https://github.com/socketry/fixture.git; exit 0; fi\nexec {} \"$@\"\n",
+                shell_quote(&real_git)
             ),
         );
         environment.prepend_path(&project.root().join("bin"));
@@ -620,7 +967,7 @@ mod tests {
             let task = (registration.factory)();
             if [
                 "cargo:release:detect",
-                "cargo:publish:pending",
+                "cargo:release:check",
                 "cargo:release:publish",
             ]
             .contains(&task.name())
@@ -631,53 +978,63 @@ mod tests {
         registry
     }
 
+    fn set_crates_io_api(environment: &mut Environment, api: &str) {
+        environment.set("BAKE_TEST_CRATES_IO_API", api);
+    }
+
+    /// A crates.io address that refuses connections, for checks that must fail before asking it anything.
+    fn unreachable_crates_io(environment: &mut Environment) {
+        set_crates_io_api(environment, "http://127.0.0.1:9/api/v1");
+    }
+
+    fn detect(project: &Project, base: &str, sha: &str) -> Result<Value> {
+        detect_release(&mut context(project), base.to_owned(), sha.to_owned())
+    }
+
+    fn check(project: &Project, version: &str, sha: &str, branch: &str) -> Result<Value> {
+        check_release(
+            &mut context(project),
+            version.to_owned(),
+            sha.to_owned(),
+            branch.to_owned(),
+        )
+    }
+
+    fn publish(project: &Project, version: &str, sha: &str, dry: bool) -> Result<Publication> {
+        publish_release(
+            &mut context(project),
+            version.to_owned(),
+            sha.to_owned(),
+            "main".to_owned(),
+            dry,
+        )
+    }
+
     #[test]
     fn registered_publish_tasks_dispatch_to_their_handlers() {
         let project = Project::new();
+        let run = |arguments: &[&str]| {
+            workflow_registry()
+                .run_arguments(
+                    project.root(),
+                    &arguments
+                        .iter()
+                        .map(|argument| (*argument).to_owned())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_err()
+                .to_string()
+        };
 
-        let error = workflow_registry()
-            .run_arguments(
-                project.root(),
-                &[
-                    "cargo:release:detect".to_owned(),
-                    "--base".to_owned(),
-                    "000000".to_owned(),
-                    "--sha".to_owned(),
-                    String::new(),
-                ],
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("release commit"));
-
-        let error = workflow_registry()
-            .run_arguments(
-                project.root(),
-                &[
-                    "cargo:publish:pending".to_owned(),
-                    "--version".to_owned(),
-                    "invalid".to_owned(),
-                ],
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("stable MAJOR.MINOR.PATCH"));
-
-        let error = workflow_registry()
-            .run_arguments(
-                project.root(),
-                &[
-                    "cargo:release:publish".to_owned(),
-                    "--version".to_owned(),
-                    "0.1.0".to_owned(),
-                    "--sha".to_owned(),
-                    String::new(),
-                ],
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("release commit"));
-    }
-
-    fn set_crates_io_api(environment: &mut Environment, api: &str) {
-        environment.set("BAKE_TEST_CRATES_IO_API", api);
+        assert!(run(&["cargo:release:detect", "--sha", ""]).contains("nonempty Git revision"));
+        assert!(
+            run(&["cargo:release:check", "--version", "0.1.0", "--sha", ""])
+                .contains("full lower-case commit ID")
+        );
+        assert!(
+            run(&["cargo:release:publish", "--version", "0.1.0", "--sha", ""])
+                .contains("full lower-case commit ID")
+        );
     }
 
     #[test]
@@ -719,20 +1076,20 @@ mod tests {
         assert!(writer.flush().is_ok());
 
         let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let output_directory = project.root().join("github-output-directory");
+        let fixture = released(&mut environment);
+        let output_directory = fixture.project.root().join("github-output-directory");
         fs::create_dir(&output_directory).unwrap();
         environment.set("GITHUB_OUTPUT", output_directory.as_os_str());
-        let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&[]), versions(&[])]);
         set_crates_io_api(&mut environment, &api);
 
-        assert!(pending_packages(&mut context(&project), "1.2.3".to_owned()).is_err());
+        assert!(check(&fixture.project, "1.2.3", &fixture.sha, "main").is_err());
         server.join().unwrap();
     }
 
     #[test]
-    fn detects_a_new_release_and_appends_github_outputs() {
+    fn detects_a_version_raise_against_the_first_parent_and_appends_github_outputs() {
         let mut environment = Environment::new();
         let project = release_project("1.2.2");
         prepare_workspace(&project, &mut environment);
@@ -746,35 +1103,170 @@ mod tests {
         let sha = commit(&project);
         let output = set_release_output(&mut environment, &project);
 
-        let result = detect_release(&mut context(&project), base, sha).unwrap();
+        let result = detect(&project, "", &sha).unwrap();
 
         assert_eq!(result, json!({"release": true, "version": "1.2.3"}));
         assert_eq!(
             fs::read_to_string(output).unwrap(),
             "release=true\nversion=1.2.3\n"
         );
+        // An explicit base is compared in the same way, and a tag may already name the commit.
+        git_ok(&project, &["tag", "v1.2.3", &sha]);
+        assert_eq!(detect(&project, &base, "HEAD").unwrap()["release"], true);
+        // Compared with itself, the version is unchanged.
+        assert_eq!(detect(&project, &sha, &sha).unwrap()["release"], false);
     }
 
     #[test]
-    fn detects_an_initial_release_when_the_base_has_no_cargo_manifest() {
+    fn detects_a_first_release_from_a_parent_without_the_packages_or_from_a_root_commit() {
         let mut environment = Environment::new();
         let project = Project::new();
         project.write("README.md", "Initial project overview.\n");
         project.write("releases.md", "# Releases\n");
         prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        environment.remove("GITHUB_OUTPUT");
+
+        project.single_package("fixture", "0.1.0");
+        prepare_notes(&project, "v0.1.0");
+        let sha = commit(&project);
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": true, "version": "0.1.0"})
+        );
+
+        let root = unreleased_project("0.0.1");
+        prepare_workspace(&root, &mut environment);
+        root.write(".gitignore", "/bin/\n/cargo-arguments.log\n");
+        git_ok(&root, &["init", "--quiet"]);
+        git_ok(&root, &["config", "user.name", "Test User"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["add", "-A"]);
+        git_ok(&root, &["commit", "--quiet", "-m", "Start the project."]);
+        // The root commit raises the version from 0.0.0, so it needs release notes.
+        assert!(
+            detect(&root, "", "HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("rises to 0.0.1, so releases.md must contain a '## v0.0.1' heading")
+        );
+    }
+
+    #[test]
+    fn never_releases_version_zero() {
+        let mut environment = Environment::new();
+        let project = unreleased_project("0.0.0");
+        prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        environment.remove("GITHUB_OUTPUT");
+        project.write("src/lib.rs", "// a new code base\n");
+        let sha = commit_message(&project, "Write the library.");
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": false, "version": ""})
+        );
+        // A root commit at 0.0.0 is not a release either.
+        let root = git_ok(&project, &["rev-list", "--max-parents=0", "HEAD"]);
+        git_ok(&project, &["checkout", "--quiet", "--detach", &root]);
+        assert_eq!(detect(&project, "", &root).unwrap()["release"], false);
+
+        for task in [
+            check(&project, "0.0.0", &sha, "main").map(|_| ()),
+            publish(&project, "0.0.0", &sha, false).map(|_| ()),
+        ] {
+            assert!(task.unwrap_err().to_string().contains("version 0.0.0"));
+        }
+    }
+
+    #[test]
+    fn a_commit_that_keeps_the_version_is_not_a_release_whatever_its_message_says() {
+        let mut environment = Environment::new();
+        environment.remove("GITHUB_OUTPUT");
+        let project = release_project("1.2.3");
+        prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        for message in [
+            "Bump patch version.",
+            "Release: v1.2.3",
+            "Bump patch version.\n\nRelease: v1.2.3",
+        ] {
+            let sha = commit_message(&project, message);
+            assert_eq!(
+                detect(&project, "", &sha).unwrap(),
+                json!({"release": false, "version": ""})
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_revisions_lower_versions_missing_notes_and_conflicting_tags() {
+        let mut environment = Environment::new();
+        environment.remove("GITHUB_OUTPUT");
+        let project = release_project("1.2.3");
+        prepare_workspace(&project, &mut environment);
         let base = initialize_git(&project, false);
 
-        project.single_package("fixture", "1.2.3");
-        prepare_notes(&project, "v1.2.3");
+        for (base, sha) in [("", ""), ("", "bad\nsha"), ("", "--all"), ("-x", "HEAD")] {
+            assert!(
+                detect(&project, base, sha)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must be a nonempty Git revision"),
+                "{base:?} {sha:?}"
+            );
+        }
+        assert!(
+            detect(&project, "missing-revision", "HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("missing-revision is not a commit")
+        );
+
+        project.write(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"1.2.2\"\nedition = \"2024\"\n",
+        );
         let sha = commit(&project);
-        let output = set_release_output(&mut environment, &project);
+        assert!(
+            detect(&project, "", &sha)
+                .unwrap_err()
+                .to_string()
+                .contains("1.2.2 is lower than previous version 1.2.3")
+        );
 
-        let result = detect_release(&mut context(&project), base, sha).unwrap();
+        project.write(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"1.2.4\"\nedition = \"2024\"\n",
+        );
+        fs::remove_file(project.root().join("releases.md")).unwrap();
+        let sha = commit(&project);
+        assert!(
+            detect(&project, &base, &sha)
+                .unwrap_err()
+                .to_string()
+                .contains("could not read releases.md")
+        );
+        project.write("releases.md", "# Releases\n\n## v1.2.3\n\nOld notes.\n");
+        assert!(
+            detect(&project, &base, &sha)
+                .unwrap_err()
+                .to_string()
+                .contains("must contain a '## v1.2.4' heading")
+        );
 
-        assert_eq!(result, json!({"release": true, "version": "1.2.3"}));
-        assert_eq!(
-            fs::read_to_string(output).unwrap(),
-            "release=true\nversion=1.2.3\n"
+        project.write("releases.md", "# Releases\n\n## v1.2.4\n\nNew notes.\n");
+        assert!(
+            detect(&project, &base, "missing-revision")
+                .unwrap_err()
+                .to_string()
+                .contains("missing-revision is not a commit")
+        );
+        git_ok(&project, &["tag", "v1.2.4", &base]);
+        assert!(
+            detect(&project, &base, &sha)
+                .unwrap_err()
+                .to_string()
+                .contains("already exists at a different commit")
         );
     }
 
@@ -783,218 +1275,86 @@ mod tests {
         let mut environment = Environment::new();
         let metadata_failure = release_project("1.2.3");
         initialize_git(&metadata_failure, false);
-        let sha = commit(&metadata_failure);
         environment.set(
             "CARGO",
             metadata_failure.root().join("missing-cargo").as_os_str(),
         );
-        assert!(detect_release(&mut context(&metadata_failure), String::new(), sha,).is_err());
+        assert!(detect(&metadata_failure, "", "HEAD").is_err());
 
         let invalid_previous = release_project("not-a-version");
-        let base = initialize_git(&invalid_previous, false);
+        initialize_git(&invalid_previous, false);
         invalid_previous.write(
             "Cargo.toml",
             "[package]\nname = \"fixture\"\nversion = \"1.2.3\"\nedition = \"2024\"\n",
         );
-        invalid_previous.write("releases.md", "# Releases\n\n## v1.2.3\n\nNotes.\n");
         invalid_previous.cargo_proxy(&mut environment, None);
         let sha = commit(&invalid_previous);
         assert!(
-            detect_release(&mut context(&invalid_previous), base, sha)
+            detect(&invalid_previous, "", &sha)
                 .unwrap_err()
                 .to_string()
                 .contains("stable MAJOR.MINOR.PATCH")
+        );
+
+        let unparsable = release_project("1.2.3");
+        prepare_workspace(&unparsable, &mut environment);
+        unparsable.write("Cargo.toml", "not valid toml");
+        initialize_git(&unparsable, false);
+        unparsable.single_package("fixture", "1.2.4");
+        let sha = commit(&unparsable);
+        assert!(
+            detect(&unparsable, "", &sha)
+                .unwrap_err()
+                .to_string()
+                .contains("could not parse previous workspace")
+        );
+
+        let failing_git = release_project("1.2.3");
+        prepare_workspace(&failing_git, &mut environment);
+        initialize_git(&failing_git, false);
+        failing_git.git_proxy(&mut environment, Some("rev-parse"));
+        assert!(
+            detect(&failing_git, "", "HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("could not check whether the clone is shallow: fake git failure")
+        );
+        let path = environment.original("PATH").unwrap_or_default();
+        environment.set("PATH", &path);
+        failing_git.git_failing(
+            &mut environment,
+            "rev-parse --verify --quiet HEAD^1^{commit}",
+        );
+        assert!(
+            detect(&failing_git, "", "HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("could not resolve HEAD^1^{commit}: fake git failure")
         );
 
         let missing_git = release_project("1.2.3");
         missing_git.cargo_proxy(&mut environment, None);
         environment.set("PATH", missing_git.root().as_os_str());
         assert!(
-            detect_release(
-                &mut context(&missing_git),
-                "base-revision".to_owned(),
-                "deadbeef".to_owned(),
-            )
-            .is_err()
-        );
-        assert!(
-            detect_release(
-                &mut context(&missing_git),
-                "000000".to_owned(),
-                "deadbeef".to_owned(),
-            )
-            .is_err()
+            detect(&missing_git, "", "HEAD")
+                .unwrap_err()
+                .to_string()
+                .contains("could not run git")
         );
     }
 
     #[test]
-    fn skips_an_unchanged_release_and_allows_missing_github_output() {
+    fn detects_a_first_release_after_renaming_a_package_and_resetting_its_version() {
         let mut environment = Environment::new();
         environment.remove("GITHUB_OUTPUT");
         let project = release_project("1.2.3");
         prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-
-        let result = detect_release(&mut context(&project), base.clone(), base).unwrap();
-
-        assert_eq!(result, json!({"release": false, "version": ""}));
-    }
-
-    #[test]
-    fn rejects_invalid_revisions_lower_versions_missing_notes_and_conflicting_tags() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        let mut context = context(&project);
-
-        assert!(detect_release(&mut context, base.clone(), String::new()).is_err());
-        assert!(detect_release(&mut context, base.clone(), "bad\nsha".to_owned()).is_err());
-
-        project.write(
-            "Cargo.toml",
-            "[package]\nname = \"fixture\"\nversion = \"1.2.2\"\nedition = \"2024\"\n",
-        );
-        let sha = commit_message(&project, "Bump patch version.\n\nRelease: v1.2.2");
-        assert!(
-            detect_release(&mut context, base.clone(), sha)
-                .unwrap_err()
-                .to_string()
-                .contains("lower than previous version")
-        );
-
-        project.write(
-            "Cargo.toml",
-            "[package]\nname = \"fixture\"\nversion = \"1.2.4\"\nedition = \"2024\"\n",
-        );
-        fs::remove_file(project.root().join("releases.md")).unwrap();
-        let sha = commit_message(&project, "Bump patch version.\n\nRelease: v1.2.4");
-        assert!(
-            detect_release(&mut context, String::new(), sha.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("could not read releases.md")
-        );
-        project.write("releases.md", "# Releases\n\n## v1.2.3\n\nOld notes.\n");
-        assert!(
-            detect_release(&mut context, String::new(), sha.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("must contain a '## v1.2.4' heading")
-        );
-
-        project.write("releases.md", "# Releases\n\n## v1.2.4\n\nNew notes.\n");
-        git_ok(&project, &["tag", "v1.2.4", &base]);
-        assert!(
-            detect_release(&mut context, String::new(), sha.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("already exists at a different commit")
-        );
-    }
-
-    #[test]
-    fn reports_manifest_and_tag_lookup_failures_after_reading_the_trailer() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        project.write("Cargo.toml", "not valid toml");
-        let base = initialize_git(&project, false);
-        project.single_package("fixture", "1.2.3");
-        let sha = commit(&project);
-        assert!(
-            detect_release(&mut context(&project), base, sha.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("could not parse previous workspace")
-        );
-
-        let fake_git = project.executable("git", "#!/bin/sh\nprintf 'v1.2.3\\n'\n/bin/rm \"$0\"\n");
-        environment.set("PATH", fake_git.parent().unwrap().as_os_str());
-        assert!(detect_release(&mut context(&project), String::new(), sha).is_err());
-    }
-
-    #[test]
-    fn requires_one_exact_release_tag_trailer() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        for trailers in [
-            "Release:",
-            "Release: 1.2.3",
-            "Release: v1.2.4",
-            "Release: v01.2.3",
-            "Release: v1.2.3. Build it.",
-            "Release: v1.2.3\n extra text",
-            "Release: v1.2.3\nRelease: v1.2.3",
-            "Release: v1.2.3\nRelease: v1.2.4",
-        ] {
-            let sha = commit_message(&project, &format!("Bump patch version.\n\n{trailers}"));
-            let error = detect_release(&mut context(&project), base.clone(), sha).unwrap_err();
-            assert!(error.to_string().contains("Release"), "{trailers}: {error}");
-        }
-        for sha in ["missing-revision", "--all", "HEAD:Cargo.toml"] {
-            assert!(
-                detect_release(&mut context(&project), base.clone(), sha.to_owned())
-                    .unwrap_err()
-                    .to_string()
-                    .contains("could not read release commit")
-            );
-        }
-    }
-
-    #[test]
-    fn releases_prepared_versions_and_accepts_other_git_trailers() {
-        let mut environment = Environment::new();
-        let project = unreleased_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        prepare_notes(&project, "v1.2.3");
-        let sha = commit_message(
-            &project,
-            "Bump patch version.\n\nReviewed-by: Test User <test@example.com>\nRelease: v1.2.3\nSigned-off-by: Test User <test@example.com>",
-        );
-        git_ok(&project, &["tag", "v1.2.3", &sha]);
-        assert_eq!(
-            detect_release(&mut context(&project), base, sha).unwrap(),
-            json!({"release": true, "version": "1.2.3"})
-        );
-    }
-
-    #[test]
-    fn ignores_prose_version_changes_and_release_trailers_on_ancestors() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.2");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        project.single_package("fixture", "1.2.3");
-        commit(&project);
-        for message in [
-            "Bump patch version.",
-            "Release: v1.2.3",
-            "Document releases.\n\nRelease: v1.2.3\n\nThis is an example, not a trailer.",
-            "Document releases.\n\nExample: Release: v1.2.3",
-        ] {
-            let sha = commit_message(&project, message);
-            assert_eq!(
-                detect_release(&mut context(&project), base.clone(), sha).unwrap(),
-                json!({"release": false, "version": ""})
-            );
-        }
-    }
-
-    #[test]
-    fn detects_an_initial_release_after_renaming_a_package_and_resetting_its_version() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
+        initialize_git(&project, false);
         project.single_package("renamed-fixture", "0.1.0");
         prepare_notes(&project, "v0.1.0");
-        let sha = commit_message(&project, "Bump minor version.\n\nRelease: v0.1.0");
+        let sha = commit_message(&project, "Bump minor version.");
         assert_eq!(
-            detect_release(&mut context(&project), base, sha).unwrap(),
+            detect(&project, "", &sha).unwrap(),
             json!({"release": true, "version": "0.1.0"})
         );
     }
@@ -1002,54 +1362,483 @@ mod tests {
     #[test]
     fn invalid_prefix_prevents_release_preparation_detection_and_publication() {
         let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
+        environment.remove("GITHUB_OUTPUT");
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
         let manifest = fs::read_to_string(project.root().join("Cargo.toml")).unwrap();
         project.write(
             "Cargo.toml",
             &format!("{manifest}\n[workspace.metadata.bake.release]\ntag-prefix = 42\n"),
         );
-        initialize_git(&project, false);
-        let sha = commit(&project);
+        unreachable_crates_io(&mut environment);
         let expected = "tag-prefix must be a string";
         assert!(
-            crate::release::prepare(&context(&project), "1.2.3")
+            crate::release::prepare(&context(project), "1.2.3")
                 .unwrap_err()
                 .to_string()
                 .contains(expected)
         );
         assert!(
-            detect_release(&mut context(&project), "".to_owned(), sha.clone())
+            detect(project, "", &fixture.sha)
                 .unwrap_err()
                 .to_string()
                 .contains(expected)
         );
         assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
+            publish(project, "1.2.3", &fixture.sha, false)
                 .unwrap_err()
                 .to_string()
                 .contains(expected)
         );
         assert!(!project.cargo_arguments().contains("package --locked"));
-        assert!(!project.cargo_arguments().contains("publish --locked"));
+        assert!(!project.cargo_arguments().contains("publish --"));
+    }
 
+    #[test]
+    fn validates_a_pull_request_merge_candidate_against_its_target_branch() {
+        let mut environment = Environment::new();
+        environment.remove("GITHUB_OUTPUT");
+        let project = unreleased_project("1.2.2");
+        prepare_workspace(&project, &mut environment);
+        let base = initialize_git(&project, false);
+        git_ok(&project, &["checkout", "--quiet", "-b", "release"]);
         project.single_package("fixture", "1.2.3");
-        let cargo = project.executable(
-            "cargo-unavailable",
-            "#!/bin/sh\necho metadata denied >&2; exit 1\n",
+        prepare_notes(&project, "v1.2.3");
+        let head = commit(&project);
+        // GitHub checks out a merge of the pull request into its target branch, whose first parent is the target.
+        let merge = |change: Option<(&str, &str)>| {
+            git_ok(&project, &["checkout", "--quiet", "--detach", &base]);
+            if let Some((path, subject)) = change {
+                project.write(path, "A concurrent main branch change.\n");
+                git_ok(&project, &["add", path]);
+                git_ok(&project, &["commit", "--quiet", "-m", subject]);
+            }
+            git_ok(
+                &project,
+                &[
+                    "merge",
+                    "--quiet",
+                    "--no-ff",
+                    "release",
+                    "-m",
+                    "Merge release branch.",
+                ],
+            );
+        };
+
+        merge(None);
+        assert_eq!(
+            detect(&project, "", &head).unwrap(),
+            json!({"release": true, "version": "1.2.3"})
         );
-        environment.set("CARGO", cargo.as_os_str());
+
+        // Maintenance-only changes appear in no notes, so they do not make the release stale.
+        merge(Some((".github/workflows/test.yml", "Update CI.")));
+        assert_eq!(detect(&project, "", &head).unwrap()["release"], true);
+
+        // A change merged after the release was prepared is missing from its notes.
+        merge(Some(("unrelated.txt", "Update main.")));
+        let error = detect(&project, "", &head).unwrap_err();
         assert!(
-            publish_release(
-                &mut context(&project),
-                "1.2.3".to_owned(),
-                "HEAD".to_owned(),
-                false
-            )
-            .unwrap_err()
-            .to_string()
-            .contains("metadata denied")
+            error
+                .to_string()
+                .contains("differs from the notes generated"),
+            "{error}"
         );
+    }
+
+    #[test]
+    fn a_change_queued_behind_a_release_is_not_itself_a_release() {
+        let mut environment = Environment::new();
+        environment.remove("GITHUB_OUTPUT");
+        let project = unreleased_project("1.2.2");
+        prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        project.single_package("fixture", "1.2.3");
+        prepare_notes(&project, "v1.2.3");
+        let release = commit(&project);
+        // The merge queue checks each pull request on top of those ahead of it.
+        project.write("src/lib.rs", "// queued change\n");
+        let queued = commit_message(&project, "Change the library.");
+
+        assert_eq!(
+            detect(&project, "", &queued).unwrap(),
+            json!({"release": false, "version": ""})
+        );
+        git_ok(&project, &["checkout", "--quiet", "--detach", &release]);
+        assert_eq!(detect(&project, "", &release).unwrap()["release"], true);
+    }
+
+    #[test]
+    fn rejects_release_notes_edited_by_hand() {
+        let mut environment = Environment::new();
+        environment.remove("GITHUB_OUTPUT");
+        let project = unreleased_project("1.2.2");
+        prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        project.single_package("fixture", "1.2.3");
+        prepare_notes(&project, "v1.2.3");
+        let notes = fs::read_to_string(project.root().join("releases.md")).unwrap();
+        project.write(
+            "releases.md",
+            &notes.replace("- fixture", "- A hand-written line."),
+        );
+        let sha = commit(&project);
+
+        let error = detect(&project, "", &sha).unwrap_err();
+        assert!(
+            error.to_string().contains("A hand-written line."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn checks_that_a_merged_release_can_be_published_and_tagged() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let output = set_release_output(&mut environment, &fixture.project);
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&["1.2.3"]), versions(&["1.2.2"])]);
+        set_crates_io_api(&mut environment, &api);
+
+        let result = check(&fixture.project, "1.2.3", &fixture.sha, "main").unwrap();
+
+        assert_eq!(
+            result,
+            json!({"tag": "v1.2.3", "tagged": false, "has_packages": true, "packages": ["beta"]})
+        );
+        assert_eq!(fs::read_to_string(output).unwrap(), "has_packages=true\n");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn refuses_a_release_that_cannot_be_published_before_asking_crates_io() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        let sha = fixture.sha.as_str();
+        unreachable_crates_io(&mut environment);
+        let error = |version: &str, sha: &str, branch: &str| {
+            check(project, version, sha, branch)
+                .unwrap_err()
+                .to_string()
+        };
+
+        assert!(error("1.2.3", "abc123", "main").contains("full lower-case commit ID"));
+        assert!(error("1.2.3", sha, "feature/x").contains("branch must contain"));
+        assert!(error("1.2", sha, "main").contains("stable MAJOR.MINOR.PATCH"));
+        assert!(error("0.0.0", sha, "main").contains("never released"));
+        assert!(error("1.2.3", &fixture.parent, "main").contains(&format!(
+            "the checked-out commit is {sha}, not the release commit"
+        )));
+        assert!(
+            error("1.2.4", sha, "main")
+                .contains("does not raise the workspace version to 1.2.4, so it is not the release commit for v1.2.4")
+        );
+        assert!(error("1.2.3", sha, "missing").contains("git fetch origin missing failed"));
+
+        git_ok(project, &["tag", "v1.2.3", &fixture.parent]);
+        assert!(error("1.2.3", sha, "main").contains("already exists at a different commit"));
+        git_ok(project, &["tag", "--delete", "v1.2.3"]);
+
+        // A release commit that was never merged to main.
+        workspace_at(project, "1.2.4");
+        let unmerged = commit(project);
+        assert!(
+            error("1.2.4", &unmerged, "main")
+                .contains("is not on the first-parent history of main")
+        );
+
+        // A merged commit that does not change the version.
+        git_ok(project, &["checkout", "--quiet", "--detach", sha]);
+        project.write("alpha/src/lib.rs", "// changed\n");
+        let later = commit_message(project, "Change alpha.");
+        push_main(project);
+        assert!(error("1.2.3", &later, "main").contains("does not raise the workspace version"));
+
+        project.git_proxy(&mut environment, Some("rev-list"));
+        assert!(error("1.2.3", &later, "main").contains("could not read the history"));
+        environment.set("BAKE_TEST_GIT_FAILURE", "");
+
+        git_ok(
+            project,
+            &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+        );
+        let failure = error("1.2.3", &later, "main");
+        assert!(
+            failure.contains("git fetch origin main failed"),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn refuses_to_publish_a_commit_whose_workflows_differ_from_the_branch_unless_it_is_tagged() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        project.write(".github/workflows/test.yml", "# CI\n");
+        commit_message(project, "Update CI.");
+        push_main(project);
+        git_ok(project, &["checkout", "--quiet", "--detach", &fixture.sha]);
+        unreachable_crates_io(&mut environment);
+
+        let error = check(project, "1.2.3", &fixture.sha, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("differ from those of main's tip"), "{error}");
+        assert!(error.contains("stopped before publishing"), "{error}");
+        assert!(error.contains(&format!(
+            "`git tag -a v1.2.3 {} -m \"Release v1.2.3\" && git push origin v1.2.3`",
+            fixture.sha
+        )));
+
+        // Once tagged by hand, the release goes ahead and keeps the tag.
+        git_ok(
+            project,
+            &["tag", "-a", "v1.2.3", &fixture.sha, "-m", "Release v1.2.3"],
+        );
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&["1.2.3"]), versions(&["1.2.3"])]);
+        set_crates_io_api(&mut environment, &api);
+        assert_eq!(
+            check(project, "1.2.3", &fixture.sha, "main").unwrap()["tagged"],
+            true
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn refuses_to_publish_anything_when_a_package_is_not_on_crates_io() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        let (api, server) = crate::crates_io::tests::mock_server(vec![
+            (404, "crate not found"),
+            versions(&["1.2.2"]),
+            (404, "crate not found"),
+            (404, "crate not found"),
+            (404, "crate not found"),
+            versions(&["1.2.2"]),
+        ]);
+        set_crates_io_api(&mut environment, &api);
+
+        let error = check(project, "1.2.3", &fixture.sha, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("alpha is not on crates.io yet"), "{error}");
+        assert!(error.contains(&format!(
+            "From a checkout of {0} (`git fetch origin && git switch --detach {0}`), run `cargo bake cargo:bootstrap`",
+            fixture.sha
+        )));
+        assert!(
+            publish(project, "1.2.3", &fixture.sha, true)
+                .unwrap_err()
+                .to_string()
+                .contains("alpha, beta are not on crates.io yet")
+        );
+        assert!(
+            publish(project, "1.2.3", &fixture.sha, false)
+                .unwrap_err()
+                .to_string()
+                .contains("alpha is not on crates.io yet")
+        );
+        server.join().unwrap();
+        assert!(!project.cargo_arguments().contains("publish --"));
+        assert!(
+            !git(project, &["rev-parse", "refs/tags/v1.2.3"])
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn a_dry_publish_reports_the_plan_without_acting() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&["1.2.3"]), versions(&[])]);
+        set_crates_io_api(&mut environment, &api);
+
+        let result = publish(project, "1.2.3", &fixture.sha, true).unwrap();
+        assert_eq!(
+            result.to_string(),
+            "Would release v1.2.3; nothing was changed.\nWould publish to crates.io: beta\nAlready published: alpha"
+        );
+        let result = serde_json::to_value(&result).unwrap();
+
+        assert_eq!(result["dry"], true);
+        assert_eq!(result["tag"], "v1.2.3");
+        assert_eq!(result["published"], json!(["beta"]));
+        assert_eq!(result["already_published"], json!(["alpha"]));
+        assert_eq!(result["github_release"], Value::Null);
+        assert!(!project.cargo_arguments().contains("publish --"));
+        assert!(
+            !git(project, &["rev-parse", "refs/tags/v1.2.3"])
+                .status
+                .success()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn publishes_remaining_packages_tags_the_commit_and_creates_a_release() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        install_gh(project, &mut environment);
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&["1.2.3"]), versions(&["1.2.2"])]);
+        set_crates_io_api(&mut environment, &api);
+
+        let result = publish(project, "1.2.3", &fixture.sha, false).unwrap();
+        assert_eq!(
+            result.to_string(),
+            "Released v1.2.3: https://github.com/socketry/fixture/releases/tag/v1.2.3\nPublished to crates.io: beta\nAlready published: alpha"
+        );
+        let result = serde_json::to_value(&result).unwrap();
+
+        assert_eq!(result["tag"], "v1.2.3");
+        assert_eq!(result["published"], json!(["beta"]));
+        assert_eq!(result["already_published"], json!(["alpha"]));
+        assert!(
+            project
+                .cargo_arguments()
+                .contains("publish --workspace --locked --exclude alpha")
+        );
+        assert!(
+            fs::read_to_string(project.root().join("gh-release-notes"))
+                .unwrap()
+                .contains("- fixture")
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+        // The annotated tag was pushed and names the release commit.
+        let origin = project.root().join("origin.git");
+        let pushed = Command::new("git")
+            .arg("--git-dir")
+            .arg(&origin)
+            .args(["rev-parse", "refs/tags/v1.2.3^{commit}"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&pushed.stdout).trim(), fixture.sha);
+        assert_eq!(
+            git_ok(project, &["cat-file", "-t", "refs/tags/v1.2.3"]),
+            "tag"
+        );
+    }
+
+    #[test]
+    fn a_re_run_keeps_the_tag_and_publishes_nothing_already_published() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        install_gh(project, &mut environment);
+        git_ok(
+            project,
+            &["tag", "-a", "v1.2.3", &fixture.sha, "-m", "Release v1.2.3"],
+        );
+        // A push of the tag would fail, so none may be made.
+        git_ok(
+            project,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "/nonexistent/origin.git",
+            ],
+        );
+        let output = set_release_output(&mut environment, project);
+        let (api, server) = crate::crates_io::tests::mock_server(vec![
+            versions(&["1.2.3"]),
+            versions(&["1.2.3"]),
+            versions(&["1.2.3"]),
+            versions(&["1.2.3"]),
+        ]);
+        set_crates_io_api(&mut environment, &api);
+
+        assert_eq!(
+            check(project, "1.2.3", &fixture.sha, "main").unwrap(),
+            json!({"tag": "v1.2.3", "tagged": true, "has_packages": false, "packages": []})
+        );
+        assert_eq!(fs::read_to_string(output).unwrap(), "has_packages=false\n");
+
+        let result = publish(project, "1.2.3", &fixture.sha, false).unwrap();
+        assert!(
+            result
+                .to_string()
+                .ends_with("\nPublished to crates.io: none\nAlready published: alpha, beta"),
+            "{result}"
+        );
+        assert!(!project.cargo_arguments().contains("publish --"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_publish_tag_and_github_release_failures() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        install_gh(project, &mut environment);
+        let (api, server) = crate::crates_io::tests::mock_server(vec![
+            versions(&[]),
+            versions(&[]),
+            versions(&["1.2.3"]),
+            versions(&["1.2.3"]),
+        ]);
+        set_crates_io_api(&mut environment, &api);
+
+        environment.set("BAKE_TEST_CARGO_FAILURE", "publish");
+        let error = publish(project, "1.2.3", &fixture.sha, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("cargo publish --workspace --locked failed"),
+            "{error}"
+        );
+        assert!(
+            !git(project, &["rev-parse", "refs/tags/v1.2.3"])
+                .status
+                .success()
+        );
+        environment.set("BAKE_TEST_CARGO_FAILURE", "");
+
+        // The remote refuses the tag.
+        project.write("origin.git/hooks/pre-receive", "#!/bin/sh\nexit 1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                project.root().join("origin.git/hooks/pre-receive"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        assert!(
+            publish(project, "1.2.3", &fixture.sha, false)
+                .unwrap_err()
+                .to_string()
+                .contains("git push origin refs/tags/v1.2.3 failed")
+        );
+        server.join().unwrap();
+
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        project.executable(
+            "gh",
+            "#!/bin/sh\nif [ \"$1 $2\" = 'release view' ]; then echo 'release not found' >&2; exit 1; fi\necho 'release creation denied' >&2; exit 1\n",
+        );
+        environment.prepend_path(&project.root().join("bin"));
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&["1.2.3"]), versions(&["1.2.3"])]);
+        set_crates_io_api(&mut environment, &api);
+        assert!(
+            publish(project, "1.2.3", &fixture.sha, false)
+                .unwrap_err()
+                .to_string()
+                .contains("GitHub release creation failed")
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -1072,7 +1861,8 @@ mod tests {
             &format!("{manifest}\n[workspace.metadata.bake.release]\ntag-prefix = 'base-v'\n"),
         );
         prepare_notes(&project, "base-v0.1.0");
-        let sha = commit_message(&project, "Rename the package.\n\nRelease: base-v0.1.0");
+        let sha = commit_message(&project, "Rename the package.");
+        push_main(&project);
 
         assert_eq!(
             crate::release::prepare(&context(&project), "0.1.0").unwrap()["tag"],
@@ -1084,12 +1874,13 @@ mod tests {
         );
 
         install_gh(&project, &mut environment);
-        let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
+        let (api, server) = crate::crates_io::tests::mock_server(vec![versions(&[])]);
         set_crates_io_api(&mut environment, &api);
         let result = publish_release(
             &mut context(&project),
             "0.1.0".to_owned(),
             sha.clone(),
+            "main".to_owned(),
             false,
         )
         .unwrap();
@@ -1105,86 +1896,6 @@ mod tests {
         assert!(notes.contains("Renamed package."));
         assert!(!notes.contains("Historical package."));
         server.join().unwrap();
-    }
-
-    #[test]
-    fn validates_the_merge_candidate_using_the_pull_request_head_trailer() {
-        let mut environment = Environment::new();
-        let project = unreleased_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        git_ok(&project, &["checkout", "-b", "release"]);
-        prepare_notes(&project, "v1.2.3");
-        let head = commit(&project);
-        let merge = |change: Option<(&str, &str)>| {
-            git_ok(&project, &["checkout", "--quiet", "--detach", &base]);
-            if let Some((path, subject)) = change {
-                project.write(path, "A concurrent main branch change.\n");
-                git_ok(&project, &["add", path]);
-                git_ok(&project, &["commit", "--quiet", "-m", subject]);
-            }
-            git_ok(
-                &project,
-                &["merge", "--no-ff", "release", "-m", "Merge release branch."],
-            );
-            git_ok(&project, &["rev-parse", "HEAD"])
-        };
-
-        let candidate = merge(None);
-        assert_eq!(
-            detect_release(&mut context(&project), base.clone(), candidate).unwrap(),
-            json!({"release": false, "version": ""})
-        );
-        assert_eq!(
-            detect_release(&mut context(&project), base.clone(), head.clone()).unwrap(),
-            json!({"release": true, "version": "1.2.3"})
-        );
-
-        // Maintenance-only changes appear in no notes, so they do not make the release stale.
-        merge(Some((".github/workflows/test.yml", "Update CI.")));
-        assert_eq!(
-            detect_release(&mut context(&project), base.clone(), head.clone()).unwrap(),
-            json!({"release": true, "version": "1.2.3"})
-        );
-
-        // A change merged after the release was prepared is missing from its notes.
-        merge(Some(("unrelated.txt", "Update main.")));
-        let error = detect_release(&mut context(&project), base.clone(), head.clone()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("differs from the notes generated"),
-            "{error}"
-        );
-
-        project.single_package("fixture", "1.2.4");
-        assert!(
-            detect_release(&mut context(&project), base, head)
-                .unwrap_err()
-                .to_string()
-                .contains("match the workspace version")
-        );
-    }
-
-    #[test]
-    fn rejects_release_notes_edited_by_hand() {
-        let mut environment = Environment::new();
-        let project = unreleased_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let base = initialize_git(&project, false);
-        prepare_notes(&project, "v1.2.3");
-        let notes = fs::read_to_string(project.root().join("releases.md")).unwrap();
-        project.write(
-            "releases.md",
-            &notes.replace("- fixture", "- A hand-written line."),
-        );
-        let sha = commit(&project);
-
-        let error = detect_release(&mut context(&project), base, sha).unwrap_err();
-        assert!(
-            error.to_string().contains("A hand-written line."),
-            "{error}"
-        );
     }
 
     #[test]
@@ -1461,25 +2172,6 @@ mod tests {
     }
 
     #[test]
-    fn returns_unpublished_packages_and_writes_the_pending_output() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let output = set_release_output(&mut environment, &project);
-        let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
-        set_crates_io_api(&mut environment, &api);
-
-        let result = pending_packages(&mut context(&project), "1.2.3".to_owned()).unwrap();
-
-        assert_eq!(
-            result,
-            json!({"has_packages": true, "packages": ["fixture"]})
-        );
-        assert_eq!(fs::read_to_string(output).unwrap(), "has_packages=true\n");
-        assert_eq!(server.join().unwrap().len(), 1);
-    }
-
-    #[test]
     fn validates_publication_state_before_checking_crates_io() {
         let mut environment = Environment::new();
         let empty = Project::new();
@@ -1561,196 +2253,267 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_publish_reports_the_plan_without_acting() {
+    fn reports_git_failures_at_each_step_of_the_release_checks() {
         let mut environment = Environment::new();
-        let project = Project::new();
-        project.write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"1.2.3\"\nedition = \"2024\"\n",
-        );
-        for name in ["alpha", "beta"] {
-            project.write(
-                format!("{name}/Cargo.toml"),
-                &format!("[package]\nname = \"{name}\"\nversion.workspace = true\nedition.workspace = true\n"),
-            );
-            project.write(format!("{name}/src/lib.rs"), "// fixture\n");
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        let sha = fixture.sha.as_str();
+        unreachable_crates_io(&mut environment);
+        let path = environment.original("PATH").unwrap_or_default();
+
+        for arguments in [
+            "rev-parse --verify --quiet refs/tags/v1.2.3^{commit}".to_owned(),
+            format!("rev-parse --verify --quiet {sha}^1^{{commit}}"),
+            format!("rev-parse --verify --quiet {sha}:.github/workflows"),
+            "rev-parse --verify --quiet refs/remotes/origin/main:.github/workflows".to_owned(),
+        ] {
+            project.git_failing(&mut environment, &arguments);
+            let error = check(project, "1.2.3", sha, "main")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("fake git failure"), "{arguments}: {error}");
+            environment.set("PATH", &path);
         }
-        project.write("releases.md", "# Releases\n\n## v1.2.3\n\nRelease notes.\n");
-        prepare_workspace(&project, &mut environment);
-        let _base = initialize_git(&project, true);
-        let sha = git_ok(&project, &["rev-parse", "HEAD"]);
-        let (api, server) = crate::crates_io::tests::mock_server(vec![
-            (200, r#"{"versions":[{"num":"1.2.3"}]}"#),
-            (404, "crate not found"),
-        ]);
-        set_crates_io_api(&mut environment, &api);
-
-        let result =
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, true).unwrap();
-        assert_eq!(
-            result.to_string(),
-            "Would release v1.2.3; nothing was changed.\nWould publish to crates.io: beta\nAlready published: alpha"
+        project.git_failing(
+            &mut environment,
+            "rev-parse --verify --quiet refs/tags/v1.2.3^{commit}",
         );
-        let result = serde_json::to_value(&result).unwrap();
-
-        assert_eq!(result["dry"], true);
-        assert_eq!(result["tag"], "v1.2.3");
-        assert_eq!(result["published"], json!(["beta"]));
-        assert_eq!(result["already_published"], json!(["alpha"]));
-        assert_eq!(result["github_release"], Value::Null);
-        assert!(!project.cargo_arguments().contains("publish"));
         assert!(
-            !git(&project, &["rev-parse", "refs/tags/v1.2.3"])
-                .status
-                .success()
+            detect(project, "", sha)
+                .unwrap_err()
+                .to_string()
+                .contains("fake git failure")
         );
-        server.join().unwrap();
+        environment.set("PATH", &path);
+
+        // Git that disappears after fetching the branch cannot read its history.
+        let real_git = std::env::split_paths(&path)
+            .map(|directory| directory.join("git"))
+            .find(|candidate| candidate.is_file())
+            .unwrap();
+        project.executable(
+            "git",
+            &format!(
+                "#!/bin/sh\n{} \"$@\"; status=$?\nif [ \"$1\" = fetch ]; then /bin/rm -f \"$0\"; fi\nexit $status\n",
+                shell_quote(&real_git)
+            ),
+        );
+        environment.set("PATH", project.root().join("bin").as_os_str());
+        assert!(
+            check(project, "1.2.3", sha, "main")
+                .unwrap_err()
+                .to_string()
+                .contains("could not run git")
+        );
+        // Without git, the checked-out commit cannot be read.
+        assert!(
+            check(project, "1.2.3", sha, "main")
+                .unwrap_err()
+                .to_string()
+                .contains("could not run git")
+        );
+        environment.set("PATH", &path);
+
+        // A version that is not a stable release cannot be compared.
+        workspace_at(project, "1.2.4-beta.1");
+        let beta = commit_message(project, "Try a prerelease.");
+        push_main(project);
+        assert!(
+            check(project, "1.2.4", &beta, "main")
+                .unwrap_err()
+                .to_string()
+                .contains("stable MAJOR.MINOR.PATCH")
+        );
     }
 
     #[test]
-    fn publishes_remaining_packages_tags_the_commit_and_creates_a_release() {
+    fn reports_crates_io_and_metadata_failures_during_the_release_checks() {
         let mut environment = Environment::new();
-        let project = Project::new();
-        project.write(
-            "Cargo.toml",
-            "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"1.2.3\"\nedition = \"2024\"\n",
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        let (api, server) = crate::crates_io::tests::mock_server(vec![(403, "registry denied")]);
+        set_crates_io_api(&mut environment, &api);
+        assert!(
+            check(project, "1.2.3", &fixture.sha, "main")
+                .unwrap_err()
+                .to_string()
+                .contains("registry denied")
         );
-        for name in ["alpha", "beta"] {
-            project.write(
-                format!("{name}/Cargo.toml"),
-                &format!("[package]\nname = \"{name}\"\nversion.workspace = true\nedition.workspace = true\n"),
-            );
-            project.write(format!("{name}/src/lib.rs"), "// fixture\n");
-        }
-        project.write("releases.md", "# Releases\n\n## v1.2.3\n\nRelease notes.\n");
-        prepare_workspace(&project, &mut environment);
-        let _base = initialize_git(&project, true);
-        let sha = git_ok(&project, &["rev-parse", "HEAD"]);
-        install_gh(&project, &mut environment);
+        server.join().unwrap();
+
+        environment.set("CARGO", project.root().join("missing-cargo").as_os_str());
+        assert!(bootstrap(project, "publish.yml").is_err());
+    }
+
+    fn bootstrap(project: &Project, workflow: &str) -> Result<Value> {
+        bootstrap_release(&context(project), "main", workflow, "crates-io")
+    }
+
+    #[test]
+    fn bootstraps_a_release_with_a_new_package_and_registers_its_publisher() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        github_origin(project, &mut environment);
+        environment.set("CARGO_REGISTRY_TOKEN", "test-token");
         let (api, server) = crate::crates_io::tests::mock_server(vec![
-            (200, r#"{"versions":[{"num":"1.2.3"}]}"#),
             (404, "crate not found"),
+            versions(&["1.2.2"]),
+            (200, r#"{"github_configs":[]}"#),
+            (
+                201,
+                r#"{"github_config":{"id":3,"crate":"alpha","repository_owner":"socketry","repository_name":"fixture","workflow_filename":"publish.yml","environment":"crates-io"}}"#,
+            ),
         ]);
         set_crates_io_api(&mut environment, &api);
 
-        let result =
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false).unwrap();
-        assert_eq!(
-            result.to_string(),
-            "Released v1.2.3: https://github.com/socketry/fixture/releases/tag/v1.2.3\nPublished to crates.io: beta\nAlready published: alpha"
-        );
-        let result = serde_json::to_value(&result).unwrap();
+        let result = bootstrap(project, "publish.yml").unwrap();
 
         assert_eq!(result["tag"], "v1.2.3");
-        assert_eq!(result["published"], json!(["beta"]));
-        assert_eq!(result["already_published"], json!(["alpha"]));
-        assert_eq!(
-            result["github_release"],
-            "https://github.com/socketry/fixture/releases/tag/v1.2.3"
+        assert_eq!(result["published"], json!(["alpha", "beta"]));
+        assert_eq!(result["trusted_publishers"][0]["status"], "created");
+        // beta, already on crates.io, keeps its own trusted publishers.
+        assert_eq!(result["trusted_publishers"].as_array().unwrap().len(), 1);
+        let next = result["next"].as_str().unwrap();
+        assert!(
+            next.contains(&format!(
+                "`gh workflow run publish.yml --ref main -f sha={}`",
+                fixture.sha
+            )),
+            "{next}"
         );
+        assert!(next.ends_with("--required true for alpha."), "{next}");
         assert!(
             project
                 .cargo_arguments()
-                .contains("publish --workspace --locked --exclude alpha")
+                .contains("publish --workspace --locked\n")
         );
+        let requests = server.join().unwrap();
+        assert!(requests[3].contains("\"crate\":\"alpha\""));
+        // Tagging is left to the publish run.
         assert!(
-            fs::read_to_string(project.root().join("gh-release-notes"))
-                .unwrap()
-                .contains("Release notes.")
-        );
-        assert_eq!(server.join().unwrap().len(), 2);
-        assert!(
-            git(&project, &["rev-parse", "refs/tags/v1.2.3"])
+            !git(project, &["rev-parse", "refs/tags/v1.2.3"])
                 .status
                 .success()
         );
     }
 
     #[test]
-    fn skips_cargo_publish_when_all_packages_are_already_published() {
+    fn refuses_unneeded_or_unsafe_bootstraps_and_reports_partial_publication() {
         let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let sha = initialize_git(&project, true);
-        install_gh(&project, &mut environment);
-        let output = set_release_output(&mut environment, &project);
-        let (api, server) = crate::crates_io::tests::mock_server(vec![
-            (200, r#"{"versions":[{"num":"1.2.3"}]}"#),
-            (200, r#"{"versions":[{"num":"1.2.3"}]}"#),
-        ]);
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        environment.set("CARGO_REGISTRY_TOKEN", "test-token");
+        let new_package = || vec![(404, "crate not found"), versions(&["1.2.2"])];
+
+        // With every crate on crates.io, the publish run can release it, and a crate
+        // that lacks a trusted publisher is registered on its own.
+        let (api, server) =
+            crate::crates_io::tests::mock_server(vec![versions(&[]), versions(&["1.2.2"])]);
         set_crates_io_api(&mut environment, &api);
-
-        let pending = pending_packages(&mut context(&project), "1.2.3".to_owned()).unwrap();
-        assert_eq!(pending, json!({"has_packages": false, "packages": []}));
-        assert_eq!(fs::read_to_string(output).unwrap(), "has_packages=false\n");
-
-        let result = publish_release(
-            &mut context(&project),
-            "1.2.3".to_owned(),
-            sha.clone(),
-            false,
-        )
-        .unwrap();
+        let error = bootstrap(project, "publish.yml").unwrap_err().to_string();
         assert!(
-            result
-                .to_string()
-                .ends_with("\nPublished to crates.io: none\nAlready published: fixture"),
-            "{result}"
+            error.contains("every package of v1.2.3 is already on crates.io"),
+            "{error}"
         );
-        let result = serde_json::to_value(&result).unwrap();
+        assert!(error.contains(&format!(
+            "`gh workflow run publish.yml --ref main -f sha={}`",
+            fixture.sha
+        )));
+        assert!(error.contains("cargo bake cargo:trusted-publishing:configure PACKAGE"));
+        server.join().unwrap();
 
-        assert_eq!(result["published"], json!([]));
-        assert_eq!(result["already_published"], json!(["fixture"]));
-        assert!(!project.cargo_arguments().contains("publish --workspace"));
-        create_release_tag(&context(&project), "v1.2.3", &sha).unwrap();
+        // The origin is not a GitHub repository.
+        let (api, server) = crate::crates_io::tests::mock_server(new_package());
+        set_crates_io_api(&mut environment, &api);
         assert!(
-            create_release_tag(&context(&project), "v1.2.3", "different-sha")
+            bootstrap(project, "publish.yml")
                 .unwrap_err()
                 .to_string()
-                .contains("already exists at a different commit")
-        );
-        assert_eq!(server.join().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn reports_release_publish_and_git_failures() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let sha = initialize_git(&project, false);
-        assert!(
-            publish_release(
-                &mut context(&project),
-                "invalid".to_owned(),
-                sha.clone(),
-                false
-            )
-            .is_err()
-        );
-        let (api, server) = crate::crates_io::tests::mock_server(vec![(404, "crate not found")]);
-        set_crates_io_api(&mut environment, &api);
-        environment.set("BAKE_TEST_CARGO_FAILURE", "publish");
-        assert!(
-            publish_release(
-                &mut context(&project),
-                "1.2.3".to_owned(),
-                sha.clone(),
-                false
-            )
-            .is_err()
+                .contains("is not a github.com repository")
         );
         server.join().unwrap();
 
+        github_origin(project, &mut environment);
+        let (api, server) = crate::crates_io::tests::mock_server(new_package());
+        set_crates_io_api(&mut environment, &api);
         assert!(
-            publish_release(
-                &mut context(&project),
-                "1.2.3".to_owned(),
-                "".to_owned(),
-                false
-            )
-            .is_err()
+            bootstrap(project, "../publish.yml")
+                .unwrap_err()
+                .to_string()
+                .contains("workflow must be a filename")
         );
-        assert!(run_git(&context(&project), &["not-a-git-command".to_owned()]).is_err());
+        server.join().unwrap();
+
+        environment.remove("CARGO_REGISTRY_TOKEN");
+        let (api, server) = crate::crates_io::tests::mock_server(new_package());
+        set_crates_io_api(&mut environment, &api);
+        assert!(
+            bootstrap(project, "publish.yml")
+                .unwrap_err()
+                .to_string()
+                .contains("set CARGO_REGISTRY_TOKEN")
+        );
+        server.join().unwrap();
+        environment.set("CARGO_REGISTRY_TOKEN", "test-token");
+
+        environment.set("BAKE_TEST_CARGO_FAILURE", "publish");
+        let (api, server) = crate::crates_io::tests::mock_server(new_package());
+        set_crates_io_api(&mut environment, &api);
+        let error = bootstrap(project, "publish.yml").unwrap_err().to_string();
+        assert!(error.contains("crates.io publication failed"), "{error}");
+        assert!(error.contains("packages uploaded before the failure stay published"));
+        assert!(error.contains(
+            "register each new package that was uploaded, of alpha, with `cargo bake cargo:trusted-publishing:configure PACKAGE`"
+        ));
+        server.join().unwrap();
+        environment.set("BAKE_TEST_CARGO_FAILURE", "");
+
+        let mut responses = new_package();
+        responses.push((403, "registry denied setup"));
+        let (api, server) = crate::crates_io::tests::mock_server(responses);
+        set_crates_io_api(&mut environment, &api);
+        let error = bootstrap(project, "publish.yml").unwrap_err().to_string();
+        assert!(
+            error.contains("alpha was published, but trusted publisher setup failed"),
+            "{error}"
+        );
+        assert!(error.contains("registry denied setup"));
+        assert!(error.contains("run `cargo bake cargo:trusted-publishing:configure alpha`"));
+        server.join().unwrap();
+
+        // From a merged commit that is not a release commit.
+        project.write("alpha/src/lib.rs", "// changed\n");
+        commit_message(project, "Change alpha.");
+        push_main(project);
+        unreachable_crates_io(&mut environment);
+        assert!(
+            bootstrap(project, "publish.yml")
+                .unwrap_err()
+                .to_string()
+                .contains("does not raise the workspace version")
+        );
+    }
+
+    #[test]
+    fn refuses_a_shallow_clone_whose_parent_may_be_missing() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+        unreachable_crates_io(&mut environment);
+        fs::write(
+            project.root().join(".git/shallow"),
+            format!("{}\n", fixture.sha),
+        )
+        .unwrap();
+
+        for result in [
+            detect(project, "", &fixture.sha).map(|_| ()),
+            check(project, "1.2.3", &fixture.sha, "main").map(|_| ()),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("the clone is shallow"), "{error}");
+        }
     }
 
     #[test]
@@ -1787,45 +2550,12 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_failed_tag_push() {
-        let _environment = Environment::new();
-        let project = release_project("1.2.3");
-        let sha = initialize_git(&project, false);
-
-        assert!(
-            create_release_tag(&context(&project), "v1.2.3", &sha)
-                .unwrap_err()
-                .to_string()
-                .contains("git push origin refs/tags/v1.2.3 failed")
-        );
-    }
-
-    #[test]
-    fn propagates_tag_creation_errors_from_release_publishing() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let sha = initialize_git(&project, false);
-        let (api, server) =
-            crate::crates_io::tests::mock_server(vec![(200, r#"{"versions":[{"num":"1.2.3"}]}"#)]);
-        set_crates_io_api(&mut environment, &api);
-
-        assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
-                .unwrap_err()
-                .to_string()
-                .contains("git push origin refs/tags/v1.2.3 failed")
-        );
-        server.join().unwrap();
-    }
-
-    #[test]
     fn propagates_errors_while_configuring_or_creating_the_tag() {
         let mut environment = Environment::new();
         let project = Project::new();
         project.executable(
             "git",
-            "#!/bin/sh\nif [ \"$1\" = rev-list ]; then exit 1; fi\nif [ \"$*\" = \"$BAKE_TEST_GIT_FAILURE\" ]; then echo rejected >&2; exit 7; fi\nexit 0\n",
+            "#!/bin/sh\nif [ \"$*\" = \"$BAKE_TEST_GIT_FAILURE\" ]; then echo rejected >&2; exit 7; fi\nexit 0\n",
         );
         environment.prepend_path(&project.root().join("bin"));
         let context = context(&project);
@@ -1838,69 +2568,31 @@ mod tests {
             environment.set("BAKE_TEST_GIT_FAILURE", command);
             assert!(create_release_tag(&context, "v1.2.3", "deadbeef").is_err());
         }
-    }
 
-    #[test]
-    fn reports_git_process_launch_failures_during_tagging() {
-        let mut environment = Environment::new();
-        let missing_git = release_project("1.2.3");
-        let sha = initialize_git(&missing_git, false);
-        environment.set("PATH", missing_git.root().as_os_str());
-        assert!(create_release_tag(&context(&missing_git), "v1.2.3", &sha).is_err());
-
-        let original_path = environment.original("PATH").unwrap();
-        environment.set("PATH", original_path);
-        let project = release_project("1.2.3");
-        let sha = initialize_git(&project, false);
-        let fake_git = project.executable(
-            "git",
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = rev-list ]; then printf '%s' '{}'; /bin/rm \"$0\"; exit 0; fi\nexit 0\n",
-                sha
-            ),
-        );
-        environment.set("PATH", fake_git.parent().unwrap().as_os_str());
-        assert!(create_release_tag(&context(&project), "v1.2.3", &sha).is_err());
-    }
-
-    #[test]
-    fn propagates_github_release_creation_failures() {
-        let mut environment = Environment::new();
-        let project = release_project("1.2.3");
-        prepare_workspace(&project, &mut environment);
-        let sha = initialize_git(&project, true);
-        project.executable(
-            "gh",
-            "#!/bin/sh\nif [ \"$1 $2\" = 'release view' ]; then echo 'release not found' >&2; exit 1; fi\necho 'release creation denied' >&2; exit 1\n",
-        );
-        environment.prepend_path(&project.root().join("bin"));
-        let (api, server) =
-            crate::crates_io::tests::mock_server(vec![(200, r#"{"versions":[{"num":"1.2.3"}]}"#)]);
-        set_crates_io_api(&mut environment, &api);
-
-        assert!(
-            publish_release(&mut context(&project), "1.2.3".to_owned(), sha, false)
-                .unwrap_err()
-                .to_string()
-                .contains("GitHub release creation failed")
-        );
-        server.join().unwrap();
+        environment.set("PATH", project.root().as_os_str());
+        assert!(create_release_tag(&context, "v1.2.3", "deadbeef").is_err());
+        assert!(run_git(&context, &["status".to_owned()]).is_err());
     }
 }
 
 #[cfg(test)]
 mod push_tests {
-    use super::push_arguments;
+    use super::authenticated_arguments;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     fn arguments(variables: &[(&str, &str)]) -> Vec<String> {
-        push_arguments("refs/tags/v1.2.3", |name| {
-            variables
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).into())
-        })
+        authenticated_arguments(
+            ["push", "origin", "refs/tags/v1.2.3"]
+                .map(str::to_owned)
+                .to_vec(),
+            |name| {
+                variables
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).into())
+            },
+        )
     }
 
     fn fill(configuration: &[String], host: &str) -> String {

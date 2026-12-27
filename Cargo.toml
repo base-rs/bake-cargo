@@ -16,9 +16,6 @@ resolver = "3"
 [workspace.metadata.bake]
 manifest = "bake/Cargo.toml"
 
-[workspace.metadata.bake.release]
-reviewers = ["base-rs/maintainers"]
-
 [lib]
 name = "bake_cargo"
 

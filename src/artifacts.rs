@@ -6,10 +6,12 @@
 use bake::{Context, Error, Result, Value};
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::process::Output;
 
 use crate::version_support::Version;
-use crate::workflow::{append_github_output, previous_versions, release_trailer};
+use crate::workflow::{
+    append_github_output, release_commit_version, require_first_parent, tagged_commit,
+    validate_commit_id,
+};
 
 /// Render the release artifacts workflow for a branch, signing environment, and the secrets its sign step receives.
 pub(crate) fn release_artifacts_workflow(
@@ -86,7 +88,7 @@ fn validate_secret_name(secret: &str) -> Result<()> {
 
 /// Find the release commit whose artifacts to build, and check that it was released from the release branch.
 ///
-/// Pass `--sha` with a pushed commit to use its `Release:` trailer, or `--tag` with an existing release tag. The tag must name a commit on `origin/BRANCH` whose trailer requests that tag and whose workspace version matches it. Run this from a checkout of the release branch with its full history and tags, never from the commit being checked. Writes the `release`, `tag`, `version`, and `sha` GitHub outputs.
+/// Pass `--sha` with the commit that the publish workflow released, or `--tag` with an existing release tag. The commit must raise the workspace version to the tag's version, be on the first-parent history of `origin/BRANCH`, and be the commit its release tag names. Run this from a checkout of the release branch with its full history and tags, never from the commit being checked. Writes the `release`, `tag`, `version`, and `sha` GitHub outputs.
 #[bake::task(name = "cargo:release:artifacts:detect")]
 pub fn detect(
     context: &mut Context,
@@ -95,73 +97,63 @@ pub fn detect(
     #[bake(default = "")] sha: String,
 ) -> Result<Value> {
     crate::github::validate_branch(&branch)?;
-    let (tag, pushed) = match (tag.is_empty(), sha.is_empty()) {
+    let sha = match (tag.is_empty(), sha.is_empty()) {
         (true, false) => {
             validate_commit_id(&sha)?;
-            match release_trailer(context, &sha)? {
-                Some(tag) => (tag, Some(sha)),
-                None => return outputs(None),
-            }
+            sha
         }
-        (false, true) => (tag, None),
+        (false, true) => {
+            tag_version(context, &tag)?;
+            tagged_commit(context, &tag)?
+                .ok_or_else(|| Error::new(format!("release tag {tag} does not exist")))?
+        }
         _ => return Err(Error::new("pass exactly one of --tag or --sha")),
     };
 
-    let version = tag_version(context, &tag)?;
-    let tagged = tagged_commit(context, &tag)?
-        .ok_or_else(|| Error::new(format!("release tag {tag} does not exist")))?;
-    let sha = match pushed {
-        Some(sha) if sha != tagged => {
+    let version = release_commit_version(context, &sha)?
+        .ok_or_else(|| {
+            Error::new(format!(
+                "commit {sha} does not raise the workspace version, so it is not a release commit"
+            ))
+        })?
+        .to_string();
+    let released = crate::release_tag(context, &version)?;
+    if !tag.is_empty() && tag != released {
+        return Err(Error::new(format!(
+            "release tag {tag} names {sha}, which releases {released}"
+        )));
+    }
+    match tagged_commit(context, &released)? {
+        Some(tagged) if tagged == sha => {}
+        Some(tagged) => {
             return Err(Error::new(format!(
-                "release tag {tag} names {tagged}, not the published commit {sha}"
+                "release tag {released} names {tagged}, not the released commit {sha}"
             )));
         }
-        _ => tagged,
-    };
-    if release_trailer(context, &sha)?.as_deref() != Some(tag.as_str()) {
-        return Err(Error::new(format!(
-            "commit {sha} is not the release commit for {tag}: its message must end with a 'Release: {tag}' trailer"
-        )));
+        None => {
+            return Err(Error::new(format!("release tag {released} does not exist")));
+        }
     }
-    require_on_branch(context, &sha, &branch)?;
-    let released = previous_versions(context, &sha)?;
-    if released.as_deref() != Some(version.as_str()) {
-        return Err(Error::new(format!(
-            "the workspace version at {sha} is {}, not {version}",
-            released.as_deref().unwrap_or("missing")
-        )));
-    }
+    require_first_parent(
+        context,
+        &sha,
+        &format!("refs/remotes/origin/{branch}"),
+        &branch,
+    )?;
 
-    outputs(Some((&tag, &version, &sha)))
+    outputs(&released, &version, &sha)
 }
 
-fn outputs(release: Option<(&str, &str, &str)>) -> Result<Value> {
-    let (tag, version, sha) = release.unwrap_or_default();
-    let flag = if release.is_some() { "true" } else { "false" };
+fn outputs(tag: &str, version: &str, sha: &str) -> Result<Value> {
     for (name, value) in [
-        ("release", flag),
+        ("release", "true"),
         ("tag", tag),
         ("version", version),
         ("sha", sha),
     ] {
         append_github_output(name, value)?;
     }
-    Ok(json!({"release": release.is_some(), "tag": tag, "version": version, "sha": sha}))
-}
-
-/// A full commit ID, as GitHub reports it, so that the checks name exactly one commit.
-fn validate_commit_id(sha: &str) -> Result<()> {
-    if matches!(sha.len(), 40 | 64)
-        && sha
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Ok(())
-    } else {
-        Err(Error::new(format!(
-            "release commit {sha:?} must be a full lower-case commit ID"
-        )))
-    }
+    Ok(json!({"release": true, "tag": tag, "version": version, "sha": sha}))
 }
 
 /// The version a release tag names, which also confines the tag to the configured prefix and a stable version.
@@ -177,58 +169,6 @@ fn tag_version(context: &Context, tag: &str) -> Result<String> {
         })
 }
 
-fn tagged_commit(context: &Context, tag: &str) -> Result<Option<String>> {
-    git(
-        context,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/tags/{tag}^{{commit}}"),
-        ],
-    )
-    .and_then(|output| match output.status.code() {
-        Some(0) => Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-        )),
-        Some(1) => Ok(None),
-        _ => Err(Error::new(format!(
-            "could not read release tag {tag}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    })
-}
-
-fn require_on_branch(context: &Context, sha: &str, branch: &str) -> Result<()> {
-    git(
-        context,
-        &[
-            "merge-base",
-            "--is-ancestor",
-            sha,
-            &format!("refs/remotes/origin/{branch}"),
-        ],
-    )
-    .and_then(|output| match output.status.code() {
-        Some(0) => Ok(()),
-        Some(1) => Err(Error::new(format!(
-            "commit {sha} is not on {branch}, so it was not released from it"
-        ))),
-        _ => Err(Error::new(format!(
-            "could not check that {sha} is on origin/{branch}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    })
-}
-
-fn git(context: &Context, arguments: &[&str]) -> Result<Output> {
-    context
-        .command("git")
-        .args(arguments)
-        .output()
-        .map_err(|error| Error::new(format!("could not run git: {error}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +182,11 @@ mod tests {
             .args(arguments)
             .output()
             .unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
@@ -255,7 +199,7 @@ mod tests {
         git_ok(project, &["rev-parse", "HEAD"])
     }
 
-    /// A repository whose `origin/main` holds a tagged `v1.2.3` release commit followed by an ordinary commit.
+    /// A repository whose `origin/main` holds a tagged `v1.2.3` release commit, which raises the version from 1.2.2, followed by an ordinary commit.
     struct Released {
         project: Project,
         release: String,
@@ -264,12 +208,15 @@ mod tests {
 
     fn released(environment: &mut Environment) -> Released {
         let project = Project::new();
-        project.single_package("fixture", "1.2.3");
+        project.single_package("fixture", "1.2.2");
         project.cargo_proxy(environment, None);
+        project.write(".gitignore", "/bin/\n/cargo-arguments.log\n/origin.git/\n");
         git_ok(&project, &["init", "--quiet"]);
         git_ok(&project, &["config", "user.name", "Test User"]);
         git_ok(&project, &["config", "user.email", "test@example.com"]);
-        let release = commit(&project, "Bump patch version.\n\nRelease: v1.2.3");
+        commit(&project, "Start the project.");
+        project.single_package("fixture", "1.2.3");
+        let release = commit(&project, "Bump patch version.");
         git_ok(&project, &["tag", "-a", "v1.2.3", "-m", "Release v1.2.3"]);
         let later = commit(&project, "Change something.");
         let origin = project.root().join("origin.git");
@@ -281,17 +228,21 @@ mod tests {
             &project,
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
-        git_ok(
-            &project,
-            &["push", "--quiet", "origin", "HEAD:refs/heads/main"],
-        );
-        git_ok(&project, &["fetch", "--quiet", "origin"]);
+        push_main(&project);
         environment.remove("GITHUB_OUTPUT");
         Released {
             project,
             release,
             later,
         }
+    }
+
+    fn push_main(project: &Project) {
+        git_ok(
+            project,
+            &["push", "--quiet", "origin", "HEAD:refs/heads/main"],
+        );
+        git_ok(project, &["fetch", "--quiet", "origin"]);
     }
 
     fn run(project: &Project, branch: &str, tag: &str, sha: &str) -> Result<Value> {
@@ -316,8 +267,10 @@ mod tests {
         )
         .unwrap();
         assert!(!workflow.contains("__"));
-        assert!(workflow.contains("    branches: [main]\n"));
-        assert!(workflow.contains("github.ref == 'refs/heads/main'"));
+        assert!(workflow.contains("  workflow_call:\n    inputs:\n      sha:\n"));
+        assert!(!workflow.contains("workflow_run"));
+        assert!(!workflow.contains("Release:"));
+        assert!(workflow.contains("    if: github.ref == 'refs/heads/main'\n"));
         assert!(workflow.contains("--branch main --tag"));
         assert!(workflow.contains("    environment: android-release\n"));
         assert!(workflow.contains(
@@ -342,7 +295,7 @@ mod tests {
         assert!(plain.contains(
             "      - name: Sign the release artifacts\n        timeout-minutes: 5\n        run: |\n"
         ));
-        assert!(plain.contains("    branches: [trunk]\n"));
+        assert!(plain.contains("    if: github.ref == 'refs/heads/trunk'\n"));
         assert!(plain.contains("    environment: release-artifacts\n"));
     }
 
@@ -351,7 +304,7 @@ mod tests {
         let workflow = release_artifacts_workflow("main", "release", &["KEY".to_owned()]).unwrap();
         let steps = workflow_steps(&workflow);
 
-        assert_eq!(steps.len(), 19);
+        assert_eq!(steps.len(), 18);
         for (step, next) in steps {
             let expected = if step == "      - name: Build the release artifacts" {
                 "        timeout-minutes: 30"
@@ -400,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_a_release_from_its_published_commit_or_its_tag() {
+    fn detects_a_release_from_its_released_commit_or_its_tag() {
         let mut environment = Environment::new();
         let fixture = released(&mut environment);
         let output = fixture.project.root().join("github-output");
@@ -426,20 +379,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_a_published_commit_without_a_release_trailer() {
+    fn rejects_a_commit_that_does_not_raise_the_version() {
         let mut environment = Environment::new();
         let fixture = released(&mut environment);
-        let output = fixture.project.root().join("github-output");
-        environment.set("GITHUB_OUTPUT", output.as_os_str());
+        let project = &fixture.project;
 
-        assert_eq!(
-            run(&fixture.project, "main", "", &fixture.later).unwrap(),
-            json!({"release": false, "tag": "", "version": "", "sha": ""})
+        assert!(
+            error(project, "main", "", &fixture.later)
+                .contains("does not raise the workspace version")
         );
-        assert_eq!(
-            fs::read_to_string(&output).unwrap(),
-            "release=false\ntag=\nversion=\nsha=\n"
-        );
+        git_ok(project, &["tag", "v1.2.4", &fixture.later]);
+        assert!(error(project, "main", "v1.2.4", "").contains("not a release commit"));
+        // A full commit ID that the repository does not have has no version.
+        assert!(error(project, "main", "", &"1".repeat(40)).contains("not a release commit"));
+
+        project.single_package("fixture", "1.2.1");
+        let lowered = commit(project, "Lower the version.");
+        assert!(error(project, "main", "", &lowered).contains("lower than previous version"));
     }
 
     #[test]
@@ -459,10 +415,6 @@ mod tests {
         assert!(error(project, "main", "v1.2", "").contains("not a release tag"));
         assert!(error(project, "main", "release-1.2.3", "").contains("not a release tag"));
         assert!(error(project, "main", "v1.2.4", "").contains("v1.2.4 does not exist"));
-        // A full commit ID that the repository does not have.
-        assert!(
-            error(project, "main", "", &"1".repeat(40)).contains("could not read release commit")
-        );
     }
 
     #[test]
@@ -471,41 +423,79 @@ mod tests {
         let fixture = released(&mut environment);
         let project = &fixture.project;
 
-        // A tag on a commit that is not a release commit.
-        git_ok(project, &["tag", "v1.2.4", &fixture.later]);
-        assert!(
-            error(project, "main", "v1.2.4", "").contains("is not the release commit for v1.2.4")
-        );
+        // A tag that names a release commit for another version.
+        git_ok(project, &["tag", "v1.2.9", &fixture.release]);
+        assert!(error(project, "main", "v1.2.9", "").contains(&format!(
+            "release tag v1.2.9 names {}, which releases v1.2.3",
+            fixture.release
+        )));
 
         // A release commit and tag that never reached main.
         project.single_package("fixture", "1.2.5");
-        let side = commit(project, "Bump patch version.\n\nRelease: v1.2.5");
+        let side = commit(project, "Bump patch version.");
         git_ok(project, &["tag", "v1.2.5", &side]);
-        assert!(error(project, "main", "v1.2.5", "").contains("is not on main"));
-        assert!(error(project, "main", "", &side).contains("is not on main"));
-        assert!(error(project, "missing", "v1.2.3", "").contains("could not check"));
+        assert!(
+            error(project, "main", "v1.2.5", "")
+                .contains("not on the first-parent history of main")
+        );
+        assert!(
+            error(project, "main", "", &side).contains("not on the first-parent history of main")
+        );
+        assert!(error(project, "missing", "v1.2.3", "").contains("could not read the history"));
 
-        // A published commit whose tag names another commit.
+        // A released commit whose tag names another commit.
         project.single_package("fixture", "1.2.6");
         git_ok(project, &["tag", "v1.2.6", &side]);
-        let moved = commit(project, "Bump patch version.\n\nRelease: v1.2.6");
+        let moved = commit(project, "Bump patch version.");
         assert!(error(project, "main", "", &moved).contains(&format!("names {side}")));
 
-        // A published commit whose tag was never created.
+        // A released commit whose tag was never created.
         project.single_package("fixture", "1.2.7");
-        let untagged = commit(project, "Bump patch version.\n\nRelease: v1.2.7");
+        let untagged = commit(project, "Bump patch version.");
         assert!(error(project, "main", "", &untagged).contains("v1.2.7 does not exist"));
 
-        // A release commit on main whose workspace version is not the tag's.
-        let mismatched = commit(project, "Bump patch version.\n\nRelease: v1.2.8");
-        git_ok(project, &["tag", "v1.2.8", &mismatched]);
+        // A release commit that reached main only through a merge, not on its first-parent history.
         git_ok(
             project,
-            &["push", "--quiet", "origin", "HEAD:refs/heads/main"],
+            &["checkout", "--quiet", "-b", "side", &fixture.later],
         );
-        git_ok(project, &["fetch", "--quiet", "origin"]);
-        assert!(error(project, "main", "v1.2.8", "").contains("workspace version at"));
-        assert!(error(project, "main", "v1.2.8", "").contains("is 1.2.7, not 1.2.8"));
+        project.single_package("fixture", "1.2.8");
+        let merged = commit(project, "Bump patch version.");
+        git_ok(project, &["tag", "v1.2.8", &merged]);
+        git_ok(
+            project,
+            &["checkout", "--quiet", "--detach", &fixture.later],
+        );
+        git_ok(
+            project,
+            &["merge", "--quiet", "--no-ff", "-m", "Merge.", "side"],
+        );
+        push_main(project);
+        assert!(
+            error(project, "main", "", &merged).contains("not on the first-parent history of main")
+        );
+    }
+
+    #[test]
+    fn reports_tag_prefix_and_tag_lookup_failures_for_a_released_commit() {
+        let mut environment = Environment::new();
+        let fixture = released(&mut environment);
+        let project = &fixture.project;
+
+        project.git_failing(
+            &mut environment,
+            "rev-parse --verify --quiet refs/tags/v1.2.3^{commit}",
+        );
+        assert!(error(project, "main", "", &fixture.release).contains("fake git failure"));
+
+        let manifest = fs::read_to_string(project.root().join("Cargo.toml")).unwrap();
+        project.write(
+            "Cargo.toml",
+            &format!("{manifest}\n[package.metadata.bake.release]\ntag-prefix = 42\n"),
+        );
+        assert!(
+            error(project, "main", "", &fixture.release).contains("tag-prefix must be a string")
+        );
     }
 
     #[test]
@@ -520,7 +510,7 @@ mod tests {
         assert!(run(project, "main", "v1.2.3", "").is_err());
         environment.remove("GITHUB_OUTPUT");
 
-        project.git_proxy(&mut environment, Some("show"));
+        project.git_proxy(&mut environment, Some("rev-parse"));
         assert!(error(project, "main", "v1.2.3", "").contains("fake git failure"));
         environment.set("BAKE_TEST_GIT_FAILURE", "");
 
@@ -536,9 +526,7 @@ mod tests {
 
         let not_repository = Project::new();
         not_repository.single_package("fixture", "1.2.3");
-        assert!(
-            error(&not_repository, "main", "v1.2.3", "").contains("could not read release tag")
-        );
+        assert!(error(&not_repository, "main", "v1.2.3", "").contains("could not resolve"));
 
         environment.set("PATH", not_repository.root().as_os_str());
         assert!(error(&not_repository, "main", "v1.2.3", "").contains("could not run git"));

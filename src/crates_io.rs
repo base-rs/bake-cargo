@@ -51,7 +51,18 @@ struct CrateVersion {
     num: String,
 }
 
-pub(crate) fn version_is_published(package: &str, version: &str) -> Result<bool> {
+/// Whether a package's version is on crates.io.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    /// The version is published.
+    Published,
+    /// The crate exists, without this version.
+    Unpublished,
+    /// The crate does not exist, so trusted publishing cannot publish it.
+    Unregistered,
+}
+
+pub(crate) fn status(package: &str, version: &str) -> Result<Status> {
     validate_package_name(package)?;
     let endpoint = format!("{}/crates/{package}/versions", api_base());
     let response = match ureq::get(&endpoint)
@@ -59,17 +70,24 @@ pub(crate) fn version_is_published(package: &str, version: &str) -> Result<bool>
         .call()
     {
         Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Ok(false),
+        Err(ureq::Error::Status(404, _)) => return Ok(Status::Unregistered),
         Err(error) => return Err(api_error("inspect published crate versions", error)),
     };
 
     let response: CrateVersionsResponse = response
         .into_json()
         .map_err(|error| Error::new(format!("could not decode crates.io response: {error}")))?;
-    Ok(response
-        .versions
-        .iter()
-        .any(|published| published.num == version))
+    Ok(
+        if response
+            .versions
+            .iter()
+            .any(|published| published.num == version)
+        {
+            Status::Published
+        } else {
+            Status::Unpublished
+        },
+    )
 }
 
 pub(crate) fn trusted_publisher_plan(
@@ -125,6 +143,33 @@ fn configure_trusted_publisher_at(
     let token = registry_token()?;
 
     let configurations = list_trusted_publishers(&token, package, api)?;
+    // A configuration without an environment accepts a run of its workflow from any branch,
+    // which a writer can add, so it would undo the environment's restriction to one branch.
+    let unscoped = configurations
+        .iter()
+        .filter(|configuration| {
+            nonempty(environment).is_some()
+                && configuration
+                    .repository_owner
+                    .eq_ignore_ascii_case(&repository.owner)
+                && configuration
+                    .repository_name
+                    .eq_ignore_ascii_case(&repository.name)
+                && configuration
+                    .environment
+                    .as_deref()
+                    .and_then(nonempty)
+                    .is_none()
+        })
+        .map(|configuration| configuration.workflow_filename.as_str())
+        .collect::<Vec<_>>();
+    if !unscoped.is_empty() {
+        return Err(Error::new(format!(
+            "{package} has a trusted publisher for {} in {} with no environment, which lets a run of that workflow from any branch publish it; delete it in the crate's settings on crates.io, then run this again",
+            unscoped.join(", "),
+            repository.full_name()
+        )));
+    }
     if let Some(configuration) = configurations.iter().find(|configuration| {
         configuration
             .repository_owner
@@ -364,26 +409,32 @@ pub(crate) mod tests {
         ]);
         environment.set("BAKE_TEST_CRATES_IO_API", &api);
 
-        assert!(version_is_published("fixture", "1.2.3").unwrap());
-        assert!(!version_is_published("fixture", "1.2.3").unwrap());
-        assert!(!version_is_published("fixture", "1.2.3").unwrap());
+        assert_eq!(status("fixture", "1.2.3").unwrap(), Status::Published);
+        assert_eq!(status("fixture", "1.2.3").unwrap(), Status::Unpublished);
+        assert_eq!(status("fixture", "1.2.3").unwrap(), Status::Unpublished);
         assert_eq!(server.join().unwrap().len(), 3);
     }
 
     #[test]
-    fn treats_missing_crates_as_unpublished_and_reports_registry_errors() {
+    fn distinguishes_published_unpublished_and_missing_crates_and_reports_registry_errors() {
         let mut environment = Environment::new();
-        assert!(version_is_published("bad/name", "1.2.3").is_err());
+        assert!(status("bad/name", "1.2.3").is_err());
 
-        let (api, server) = mock_server(vec![(404, "crate not found")]);
+        let (api, server) = mock_server(vec![
+            (404, "crate not found"),
+            (200, r#"{"versions":[{"num":"1.2.2"}]}"#),
+            (200, r#"{"versions":[{"num":"1.2.2"},{"num":"1.2.3"}]}"#),
+        ]);
         environment.set("BAKE_TEST_CRATES_IO_API", &api);
-        assert!(!version_is_published("missing", "1.2.3").unwrap());
+        assert_eq!(status("missing", "1.2.3").unwrap(), Status::Unregistered);
+        assert_eq!(status("fixture", "1.2.3").unwrap(), Status::Unpublished);
+        assert_eq!(status("fixture", "1.2.3").unwrap(), Status::Published);
         server.join().unwrap();
 
         let (api, server) = mock_server(vec![(403, "registry denied")]);
         environment.set("BAKE_TEST_CRATES_IO_API", &api);
         assert!(
-            version_is_published("fixture", "1.2.3")
+            status("fixture", "1.2.3")
                 .unwrap_err()
                 .to_string()
                 .contains("HTTP 403: registry denied")
@@ -393,7 +444,7 @@ pub(crate) mod tests {
         let (api, server) = mock_server(vec![(200, "not json")]);
         environment.set("BAKE_TEST_CRATES_IO_API", &api);
         assert!(
-            version_is_published("fixture", "1.2.3")
+            status("fixture", "1.2.3")
                 .unwrap_err()
                 .to_string()
                 .contains("could not decode crates.io response")
@@ -566,6 +617,38 @@ pub(crate) mod tests {
 
         assert_eq!(result["status"], "created");
         assert!(!requests[1].contains("\"environment\""));
+    }
+
+    #[test]
+    fn refuses_while_this_repository_has_a_trusted_publisher_without_an_environment() {
+        let mut environment = Environment::new();
+        environment.set("CARGO_REGISTRY_TOKEN", "token-value");
+        let (api, server) = mock_server(vec![(
+            200,
+            r#"{"github_configs":[
+                {"id":6,"crate":"fixture","repository_owner":"other","repository_name":"example","workflow_filename":"publish.yml","environment":null},
+                {"id":7,"crate":"fixture","repository_owner":"socketry","repository_name":"elsewhere","workflow_filename":"publish.yml","environment":null},
+                {"id":8,"crate":"fixture","repository_owner":"socketry","repository_name":"example","workflow_filename":"publish.yml","environment":"crates-io"},
+                {"id":9,"crate":"fixture","repository_owner":"Socketry","repository_name":"Example","workflow_filename":"publish.yml","environment":null},
+                {"id":10,"crate":"fixture","repository_owner":"socketry","repository_name":"example","workflow_filename":"old.yml","environment":""}
+            ]}"#,
+        )]);
+
+        let error = configure_trusted_publisher_at(
+            "fixture",
+            &repository("socketry", "example"),
+            "publish.yml",
+            "crates-io",
+            &api,
+        )
+        .unwrap_err()
+        .to_string();
+        server.join().unwrap();
+
+        assert!(
+            error.starts_with("fixture has a trusted publisher for publish.yml, old.yml in socketry/example with no environment"),
+            "{error}"
+        );
     }
 
     #[test]

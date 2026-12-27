@@ -102,12 +102,41 @@ pub mod github {
         Ok(())
     }
 
+    /// Whether the repository's latest GitHub Release has a higher version than `tag`. A release created after a higher one, such as one finished by a later re-run, is then not marked as the latest, which GitHub would otherwise do.
+    fn behind_latest(context: &Context, tag: &str) -> Result<bool> {
+        let output = context
+            .command("gh")
+            .args(["release", "view", "--json", "tagName", "--jq", ".tagName"])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.trim() == "release not found" {
+                return Ok(false);
+            }
+            return Err(Error::new(format!(
+                "could not inspect the latest GitHub release: {}",
+                stderr.trim()
+            )));
+        }
+        let latest = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let prefix = crate::release_tag::tag_prefix(context)?;
+        let version = |tag: &str| {
+            tag.strip_prefix(prefix.as_str())
+                .and_then(|version| crate::version_support::Version::parse(version).ok())
+        };
+        Ok(matches!(
+            (version(&latest), version(tag)),
+            (Some(latest), Some(released)) if latest > released
+        ))
+    }
+
     fn run_release_command(
         context: &Context,
         action: &ReleaseAction,
         tag: &str,
         notes: &str,
         draft: bool,
+        behind_latest: bool,
     ) -> Result<String> {
         let mut command = context.command("gh");
         match action {
@@ -122,6 +151,9 @@ pub mod github {
                 if draft {
                     command.arg("--draft");
                 }
+                if behind_latest {
+                    command.arg("--latest=false");
+                }
             }
             ReleaseAction::Update => {
                 command
@@ -133,6 +165,9 @@ pub mod github {
                     } else {
                         "--draft=false"
                     });
+                if behind_latest {
+                    command.arg("--latest=false");
+                }
             }
             ReleaseAction::Keep => {
                 return Err(Error::new(
@@ -189,7 +224,8 @@ pub mod github {
         match action {
             ReleaseAction::Keep => existing_url(existing.as_ref()),
             ReleaseAction::Create => {
-                let result = run_release_command(context, &action, &tag, notes, draft)?;
+                let behind = !draft && behind_latest(context, &tag)?;
+                let result = run_release_command(context, &action, &tag, notes, draft, behind)?;
                 if result.is_empty() {
                     Err(Error::new("GitHub release creation returned no URL"))
                 } else {
@@ -197,7 +233,11 @@ pub mod github {
                 }
             }
             ReleaseAction::Update => {
-                run_release_command(context, &action, &tag, notes, draft)?;
+                // Publishing a draft makes it the latest release, as creating one does.
+                let publishes_draft =
+                    !draft && existing.as_ref().is_some_and(|release| release.is_draft);
+                let behind = publishes_draft && behind_latest(context, &tag)?;
+                run_release_command(context, &action, &tag, notes, draft, behind)?;
                 existing_url(existing.as_ref())
             }
         }
@@ -310,6 +350,94 @@ pub mod github {
         }
 
         #[test]
+        fn a_release_created_after_a_higher_one_is_not_marked_latest() {
+            let mut environment = Environment::new();
+            let project = Project::new();
+            project.single_package("example", "1.2.3");
+            release_notes(&project);
+            with_gh(
+                &project,
+                &mut environment,
+                "#!/bin/sh\ncase \"$2 $3\" in\n  'view --json') if [ -n \"$LATEST\" ]; then echo \"$LATEST\"; else echo \"$LATEST_ERROR\" >&2; exit 1; fi ;;\n  'view v1.2.3') if [ -n \"$DRAFT\" ]; then echo \"$DRAFT\"; else echo 'release not found' >&2; exit 1; fi ;;\n  create*|edit*) cat >/dev/null; echo \"$@\" > create-arguments; printf '%s' 'https://github.com/socketry/example/releases/tag/v1.2.3' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
+            );
+            let create = |environment: &mut Environment, latest: &str, error: &str| {
+                environment.set("LATEST", latest);
+                environment.set("LATEST_ERROR", error);
+                let _ = std::fs::remove_file(project.root().join("create-arguments"));
+                release_task(
+                    &mut context(&project),
+                    "v1.2.3".to_owned(),
+                    "releases.md".into(),
+                    false,
+                )
+                .map(|_| std::fs::read_to_string(project.root().join("create-arguments")).unwrap())
+            };
+
+            assert!(
+                create(&mut environment, "v1.3.0", "")
+                    .unwrap()
+                    .trim_end()
+                    .ends_with("--verify-tag --latest=false")
+            );
+            for (latest, error) in [
+                ("v1.2.2", ""),
+                ("v1.2.3", ""),
+                ("nightly", ""),
+                ("", "release not found"),
+            ] {
+                let arguments = create(&mut environment, latest, error).unwrap();
+                assert!(
+                    arguments.trim_end().ends_with("--verify-tag"),
+                    "{latest}: {arguments}"
+                );
+            }
+            assert!(
+                create(&mut environment, "", "lookup denied")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("could not inspect the latest GitHub release: lookup denied")
+            );
+            // Publishing an existing draft is treated the same way.
+            environment.set(
+                "DRAFT",
+                r#"{"tagName":"v1.2.3","name":"v1.2.3","body":"","isDraft":true,"url":"https://github.com/socketry/example/releases/tag/v1.2.3"}"#,
+            );
+            for (latest, flag) in [("v1.3.0", true), ("v1.2.2", false)] {
+                let arguments = create(&mut environment, latest, "").unwrap();
+                assert!(arguments.starts_with("release edit v1.2.3"), "{arguments}");
+                assert_eq!(
+                    arguments.contains("--latest=false"),
+                    flag,
+                    "{latest}: {arguments}"
+                );
+            }
+            assert!(
+                create(&mut environment, "", "lookup denied")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lookup denied")
+            );
+            environment.set("DRAFT", "");
+
+            std::fs::remove_file(project.root().join("Cargo.toml")).unwrap();
+            assert!(create(&mut environment, "v1.3.0", "").is_err());
+
+            // A GitHub CLI that disappears after finding no release for the tag.
+            with_gh(
+                &project,
+                &mut environment,
+                "#!/bin/sh\n/bin/rm -f \"$0\"\necho 'release not found' >&2\nexit 1\n",
+            );
+            environment.set("PATH", project.root().join("bin").as_os_str());
+            assert!(
+                create(&mut environment, "v1.3.0", "")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No such file")
+            );
+        }
+
+        #[test]
         fn creates_the_release_with_notes_and_draft_status() {
             let mut environment = Environment::new();
             let project = Project::new();
@@ -374,6 +502,7 @@ pub mod github {
         fn updates_changed_notes_and_returns_the_existing_url() {
             let mut environment = Environment::new();
             let project = Project::new();
+            project.single_package("example", "1.2.3");
             let notes = release_notes(&project);
             let output = serde_json::json!({
                 "tagName": "v1.2.3",
@@ -560,6 +689,7 @@ pub mod github {
                     "v1.2.3",
                     "notes",
                     false,
+                    false,
                 )
                 .unwrap_err()
                 .to_string()
@@ -666,6 +796,7 @@ pub mod github {
                     "v1.2.3",
                     "notes",
                     true,
+                    false,
                 )
                 .unwrap(),
                 "https://example.test/release"

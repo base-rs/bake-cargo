@@ -12,68 +12,6 @@ pub(crate) struct WorkspacePackage {
     pub manifest_path: String,
 }
 
-/// Read the GitHub environment reviewers configured in Cargo metadata.
-/// Workspace metadata takes precedence, with package metadata as a fallback
-/// for single-package projects.
-pub(crate) fn release_reviewers(context: &Context) -> Result<Vec<String>> {
-    let output = command(context, ["metadata", "--format-version", "1", "--no-deps"])?;
-    let metadata: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| Error::new(format!("could not parse Cargo metadata: {error}")))?;
-
-    reviewers_from_metadata(&metadata)
-}
-
-fn reviewers_from_metadata(metadata: &Value) -> Result<Vec<String>> {
-    if let Some(reviewers) = metadata
-        .get("metadata")
-        .and_then(|value| value.get("bake"))
-        .and_then(|value| value.get("release"))
-        .and_then(|value| value.get("reviewers"))
-    {
-        return parse_reviewers(reviewers);
-    }
-
-    let workspace_root = metadata
-        .get("workspace_root")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("Cargo metadata did not contain a workspace root"))?;
-    let root_manifest = std::path::Path::new(workspace_root).join("Cargo.toml");
-    let root_package_reviewers = metadata
-        .get("packages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|package| {
-            package
-                .get("manifest_path")
-                .and_then(Value::as_str)
-                .is_some_and(|manifest| std::path::Path::new(manifest) == root_manifest)
-        })
-        .and_then(|package| package.get("metadata"))
-        .and_then(|value| value.get("bake"))
-        .and_then(|value| value.get("release"))
-        .and_then(|value| value.get("reviewers"));
-
-    match root_package_reviewers {
-        Some(reviewers) => parse_reviewers(reviewers),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn parse_reviewers(value: &Value) -> Result<Vec<String>> {
-    let reviewers = value
-        .as_array()
-        .ok_or_else(|| Error::new("Cargo metadata bake.release.reviewers must be an array"))?;
-    reviewers
-        .iter()
-        .map(|reviewer| {
-            reviewer.as_str().map(str::to_owned).ok_or_else(|| {
-                Error::new("Cargo metadata bake.release.reviewers must contain strings")
-            })
-        })
-        .collect()
-}
-
 pub(crate) fn workspace_packages(context: &Context) -> Result<Vec<WorkspacePackage>> {
     let output = command(context, ["metadata", "--format-version", "1", "--no-deps"])?;
     let metadata: Value = serde_json::from_slice(&output.stdout)
@@ -182,63 +120,27 @@ fn command<const COUNT: usize>(
     Ok(output)
 }
 
-#[cfg(test)]
-mod metadata_tests {
-    use super::*;
-    use serde_json::json;
+/// The publish workflow's job that calls the release artifacts workflow, added when the project has one.
+const ARTIFACTS_JOB: &str = "
+  # Build, sign, and attach the release artifacts of the commit just released. A called
+  # workflow sees its signing environment's secrets only when they are inherited; only its
+  # sign step refers to them, so the build never receives them.
+  artifacts:
+    needs: [check, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/__ARTIFACTS__
+    with:
+      sha: ${{ inputs.sha }}
+    secrets: inherit
+";
 
-    #[test]
-    fn workspace_release_metadata_supplies_reviewers() {
-        let metadata = json!({
-            "workspace_root": "/project",
-            "metadata": {"bake": {"release": {"reviewers": ["Team:123"]}}},
-            "packages": []
-        });
-
-        assert_eq!(reviewers_from_metadata(&metadata).unwrap(), ["Team:123"]);
-    }
-
-    #[test]
-    fn root_package_metadata_is_used_when_workspace_metadata_is_absent() {
-        let metadata = json!({
-            "workspace_root": "/project",
-            "metadata": null,
-            "packages": [{
-                "manifest_path": "/project/Cargo.toml",
-                "metadata": {"bake": {"release": {"reviewers": ["User:456"]}}}
-            }]
-        });
-
-        assert_eq!(reviewers_from_metadata(&metadata).unwrap(), ["User:456"]);
-    }
-
-    #[test]
-    fn workspace_metadata_takes_precedence_over_package_metadata() {
-        let metadata = json!({
-            "workspace_root": "/project",
-            "metadata": {"bake": {"release": {"reviewers": ["Team:123"]}}},
-            "packages": [{
-                "manifest_path": "/project/Cargo.toml",
-                "metadata": {"bake": {"release": {"reviewers": ["User:456"]}}}
-            }]
-        });
-
-        assert_eq!(reviewers_from_metadata(&metadata).unwrap(), ["Team:123"]);
-    }
-
-    #[test]
-    fn malformed_reviewer_metadata_is_rejected() {
-        let metadata = json!({
-            "workspace_root": "/project",
-            "metadata": {"bake": {"release": {"reviewers": "Team:123"}}},
-            "packages": []
-        });
-
-        assert!(reviewers_from_metadata(&metadata).is_err());
-    }
-}
-
-pub(crate) fn publish_workflow(packages: &[WorkspacePackage], branch: &str) -> Result<String> {
+pub(crate) fn publish_workflow(
+    packages: &[WorkspacePackage],
+    branch: &str,
+    filename: &str,
+    artifacts: Option<&str>,
+) -> Result<String> {
     let first = packages
         .first()
         .ok_or_else(|| Error::new("the workspace has no publishable packages"))?;
@@ -250,11 +152,16 @@ pub(crate) fn publish_workflow(packages: &[WorkspacePackage], branch: &str) -> R
     }
     crate::github::validate_branch(branch)?;
 
+    let artifacts_job = artifacts
+        .map(|artifacts| crate::artifacts::render(ARTIFACTS_JOB, &[("__ARTIFACTS__", artifacts)]))
+        .unwrap_or_default();
     Ok(crate::artifacts::render(
         include_str!("publish.yml"),
         &[
             ("__BRANCH__", branch),
+            ("__FILENAME__", filename),
             ("__BAKE_VERSION__", crate::BAKE_LAUNCHER_VERSION),
+            ("__ARTIFACTS_JOB__", &artifacts_job),
         ],
     ))
 }
@@ -277,9 +184,6 @@ mod tests {
             r#"[workspace]
 members = ["crates/alpha", "crates/private", "crates/registry"]
 resolver = "3"
-
-[workspace.metadata.bake.release]
-reviewers = ["Team:123"]
 "#,
         );
         project.write(
@@ -300,13 +204,12 @@ reviewers = ["Team:123"]
     }
 
     #[test]
-    fn reads_reviewers_and_only_crates_io_publishable_packages_from_a_workspace() {
+    fn reads_only_crates_io_publishable_packages_from_a_workspace() {
         let _environment = Environment::new();
         let project = Project::new();
         workspace(&project);
         let context = project.context();
 
-        assert_eq!(release_reviewers(&context).unwrap(), ["Team:123"]);
         let packages = workspace_packages(&context).unwrap();
         assert_eq!(
             packages
@@ -323,19 +226,6 @@ reviewers = ["Team:123"]
         );
         assert_eq!(package_by_name(&context, "alpha").unwrap().name, "alpha");
         assert!(package_by_name(&context, "private").is_err());
-    }
-
-    #[test]
-    fn reads_package_level_release_reviewers_for_a_single_package() {
-        let _environment = Environment::new();
-        let project = Project::new();
-        project.single_package("fixture", "1.2.3");
-        project.write(
-            "Cargo.toml",
-            "[package]\nname = \"fixture\"\nversion = \"1.2.3\"\nedition = \"2024\"\n\n[package.metadata.bake.release]\nreviewers = [\"ioquatix\"]\n",
-        );
-
-        assert_eq!(release_reviewers(&project.context()).unwrap(), ["ioquatix"]);
     }
 
     #[test]
@@ -358,12 +248,6 @@ reviewers = ["Team:123"]
         let invalid_json =
             project.executable("cargo-invalid-json", "#!/bin/sh\nprintf 'not json'\n");
         environment.set("CARGO", invalid_json.as_os_str());
-        assert!(
-            release_reviewers(&project.context())
-                .unwrap_err()
-                .to_string()
-                .contains("could not parse Cargo metadata")
-        );
         assert!(
             workspace_packages(&project.context())
                 .unwrap_err()
@@ -402,12 +286,6 @@ reviewers = ["Team:123"]
             .unwrap_err()
             .to_string()
             .contains("cargo package --locked failed")
-        );
-        assert!(
-            release_reviewers(&project.context())
-                .unwrap_err()
-                .to_string()
-                .contains("fixture failure")
         );
 
         let missing = project.root().join("missing-cargo");
@@ -488,32 +366,6 @@ reviewers = ["Team:123"]
     }
 
     #[test]
-    fn reports_missing_reviewer_metadata_and_malformed_reviewer_values() {
-        assert_eq!(
-            reviewers_from_metadata(&serde_json::json!({
-                "workspace_root": "/project",
-                "packages": []
-            }))
-            .unwrap(),
-            Vec::<String>::new()
-        );
-        assert!(
-            reviewers_from_metadata(&serde_json::json!({"metadata": null}))
-                .unwrap_err()
-                .to_string()
-                .contains("workspace root")
-        );
-        assert!(
-            reviewers_from_metadata(&serde_json::json!({
-                "metadata": {"bake": {"release": {"reviewers": [7]}}}
-            }))
-            .unwrap_err()
-            .to_string()
-            .contains("must contain strings")
-        );
-    }
-
-    #[test]
     fn uses_cargo_from_path_when_the_cargo_environment_variable_is_absent() {
         let mut environment = Environment::new();
         environment.remove("CARGO");
@@ -533,51 +385,133 @@ reviewers = ["Team:123"]
     }
 
     #[test]
-    fn generated_workflow_requires_a_reviewed_main_branch_release_change() {
+    fn generated_workflow_checks_changes_and_publishes_merged_version_raises() {
         let workflow = publish_workflow(
             &[package("first", "1.2.3"), package("second", "1.2.3")],
             "main",
+            "publish.yml",
+            None,
         )
         .unwrap();
 
-        assert!(workflow.contains("cargo test --workspace --locked"));
-        assert!(workflow.contains("id: detect"));
-        assert!(workflow.contains("github.event.pull_request.head.sha || github.sha"));
-        assert!(workflow.contains("BAKE_SHA: ${{ github.sha }}"));
-        assert!(workflow.contains("github.event.pull_request.base.sha || github.event.before"));
+        assert!(!workflow.contains("__"));
+        assert!(!workflow.contains("  push:"));
+        assert!(!workflow.contains("github.event.before"));
+        assert!(!workflow.contains("Release:"));
+        assert!(workflow.contains(
+            "  pull_request:\n    branches:\n      - main\n    types: [opened, synchronize, reopened, closed]\n"
+        ));
+        assert!(workflow.contains("  merge_group:\n    types: [checks_requested]\n"));
+        assert!(workflow.contains("  workflow_dispatch:\n    inputs:\n      sha:\n"));
         assert!(workflow.contains(&format!(
             "cargo install cargo-bake --version {} --locked",
             crate::BAKE_LAUNCHER_VERSION
         )));
         assert!(!workflow.contains("cargo install bake"));
-        assert_eq!(workflow.matches("persist-credentials: false").count(), 2);
-        assert!(workflow.contains("cargo bake --locked cargo:release:detect"));
-        assert!(workflow.contains("Validate release candidate"));
-        assert!(workflow.contains("cargo bake --locked cargo:release"));
-        assert!(workflow.contains("environment: crates-io"));
-        assert!(workflow.contains("contents: write"));
-        assert!(workflow.contains("Find workspace packages that need publishing"));
-        assert!(workflow.contains("cargo bake --locked cargo:publish:pending"));
-        assert!(workflow.contains("Publish workspace and create GitHub Release"));
-        assert!(workflow.contains("cargo bake --locked cargo:release:publish"));
-        assert!(workflow.contains("GH_TOKEN: ${{ github.token }}"));
-        assert!(!workflow.contains("BAKE_RELEASE_NOTES"));
-        assert!(!workflow.contains("python3 - <<'PY'"));
-        assert!(!workflow.contains("tags:\n      - \"v*\""));
-        assert!(workflow.contains("if: steps.packages.outputs.has_packages == 'true'"));
+        assert_eq!(workflow.matches("persist-credentials: false").count(), 3);
+
+        // The check job runs for pull requests and the merge queue, and for a merged commit on main.
+        assert!(workflow.contains("(github.event_name == 'pull_request' && github.event.action != 'closed') ||\n      github.event_name == 'merge_group' ||\n      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')"));
+        assert!(workflow.contains("          ref: ${{ inputs.sha }}\n          fetch-depth: 0\n"));
+        // Both jobs that run a dispatched commit's code check first, in plain shell, that the
+        // commit was merged, because anyone who can dispatch the workflow chooses the commit.
+        let gate = "          test \"$(git rev-parse HEAD)\" = \"$RELEASE_SHA\"\n          if ! git rev-list --first-parent refs/remotes/origin/main | grep -xF \"$RELEASE_SHA\" > /dev/null; then\n";
+        assert_eq!(workflow.matches(gate).count(), 2);
+        assert!(!workflow.contains("grep -q"));
+        for job in ["\n  check:\n", "\n  publish:\n"] {
+            let start = workflow.find(job).unwrap();
+            let body = &workflow[start..];
+            // Jobs are separated by a blank line.
+            let body = &body[..body[1..].find("\n\n").map_or(body.len(), |end| end + 1)];
+            let gate = body.find(gate).expect("each job checks the commit");
+            assert!(gate < body.find("dtolnay/rust-toolchain").unwrap(), "{job}");
+            assert!(gate < body.find("cargo ").unwrap(), "{job}");
+        }
         assert!(workflow.contains(
-            "BAKE_BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}"
+            "BAKE_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.event.merge_group.head_sha }}"
         ));
-        assert!(!workflow.contains("__BRANCH__"));
-        assert!(workflow.contains("      - main\n"));
+        assert!(
+            workflow
+                .contains("run: cargo bake --locked cargo:release:detect --sha \"$BAKE_SHA\"\n")
+        );
+        assert!(workflow.contains("Validate release candidate"));
+        assert!(workflow.contains("cargo bake --locked cargo:release\n"));
+        assert!(workflow.contains("cargo test --workspace --locked"));
+        assert!(workflow.contains(
+            "if: github.event_name == 'workflow_dispatch' && steps.detect.outputs.release == 'true'\n        run: cargo test"
+        ));
+
+        // Only a dispatched run on main publishes, after checking the commit.
+        assert!(workflow.contains(
+            "if: github.event_name == 'workflow_dispatch' && needs.check.outputs.release == 'true'"
+        ));
+        assert!(workflow.contains("environment: crates-io"));
+        assert!(workflow.contains("    concurrency: release-${{ inputs.sha }}\n"));
+        assert!(workflow.contains("contents: write"));
+        assert!(workflow.contains("id-token: write"));
+        assert!(workflow.contains(
+            "cargo bake --locked cargo:release:check --version \"$BAKE_VERSION\" --sha \"$BAKE_SHA\" --branch main\n"
+        ));
+        assert!(workflow.contains("if: steps.packages.outputs.has_packages == 'true'"));
+        assert!(workflow.contains("if: failure() && steps.auth.outcome == 'failure'"));
+        assert!(workflow.contains("cargo bake cargo:trusted-publishing:configure PACKAGE"));
+        assert!(workflow.contains(
+            "cargo bake --locked cargo:release:publish --version \"$BAKE_VERSION\" --sha \"$BAKE_SHA\" --branch main\n"
+        ));
+        assert!(!workflow.contains("cargo:publish:pending"));
+        assert_eq!(workflow.matches("GH_TOKEN: ${{ github.token }}").count(), 3);
+
+        // A merged pull request that changes a Cargo manifest dispatches the workflow, with no secrets.
+        assert!(workflow.contains(
+            "github.event.action == 'closed' &&\n      github.event.pull_request.merged"
+        ));
+        assert!(
+            workflow.contains("    permissions:\n      actions: write\n      contents: read\n")
+        );
+        assert!(workflow.contains(
+            "ref: ${{ github.event.pull_request.merge_commit_sha }}\n          fetch-depth: 2\n"
+        ));
+        assert!(workflow.contains("git diff --quiet HEAD^1 HEAD -- ':(glob)**/Cargo.toml'"));
+        assert!(workflow.contains(
+            "if ! gh workflow run publish.yml --repo \"$GITHUB_REPOSITORY\" --ref main -f sha=\"$MERGED_SHA\"; then\n"
+        ));
+        assert!(
+            workflow.contains(
+                "start it with: gh workflow run publish.yml --ref main -f sha=$MERGED_SHA"
+            )
+        );
+        assert!(!workflow.contains("secrets."));
+        assert!(!workflow.contains("  artifacts:"));
+        assert!(workflow.ends_with("$GITHUB_STEP_SUMMARY\"\n"));
+    }
+
+    #[test]
+    fn generated_workflow_calls_the_release_artifacts_workflow_with_the_released_commit() {
+        let workflow = publish_workflow(
+            &[package("first", "1.2.3")],
+            "trunk",
+            "release.yml",
+            Some("signed-artifacts.yml"),
+        )
+        .unwrap();
+
+        assert!(!workflow.contains("__"));
+        assert!(
+            workflow
+                .contains("gh workflow run release.yml --repo \"$GITHUB_REPOSITORY\" --ref trunk")
+        );
+        assert!(workflow.ends_with(
+            "\n  artifacts:\n    needs: [check, publish]\n    permissions:\n      contents: write\n    uses: ./.github/workflows/signed-artifacts.yml\n    with:\n      sha: ${{ inputs.sha }}\n    secrets: inherit\n"
+        ));
     }
 
     #[test]
     fn generated_workflow_gives_every_step_a_timeout() {
-        let workflow = publish_workflow(&[package("first", "1.2.3")], "main").unwrap();
+        let workflow =
+            publish_workflow(&[package("first", "1.2.3")], "main", "publish.yml", None).unwrap();
         let steps = workflow_steps(&workflow);
 
-        assert_eq!(steps.len(), 14);
+        assert_eq!(steps.len(), 19);
         for (step, next) in steps {
             let expected = if step == "      - name: Run tests" {
                 "        timeout-minutes: 10"
@@ -594,6 +528,8 @@ reviewers = ["Team:123"]
             publish_workflow(
                 &[package("first", "1.2.3"), package("second", "1.2.4")],
                 "main",
+                "publish.yml",
+                None,
             )
             .is_err()
         );
@@ -602,16 +538,21 @@ reviewers = ["Team:123"]
     #[test]
     fn generated_workflow_rejects_empty_package_lists_and_bad_branch_names() {
         assert!(
-            publish_workflow(&[], "main")
+            publish_workflow(&[], "main", "publish.yml", None)
                 .unwrap_err()
                 .to_string()
                 .contains("no publishable packages")
         );
         assert!(
-            publish_workflow(&[package("first", "1.2.3")], "release/1.2.3")
-                .unwrap_err()
-                .to_string()
-                .contains("branch")
+            publish_workflow(
+                &[package("first", "1.2.3")],
+                "release/1.2.3",
+                "publish.yml",
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("branch")
         );
     }
 }

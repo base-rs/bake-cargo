@@ -89,6 +89,21 @@ impl Project {
         environment.prepend_path(&self.root().join("bin"));
         path
     }
+
+    /// Put a `git` ahead on `PATH` that fails when its arguments are exactly `arguments`, and otherwise runs the real git.
+    pub fn git_failing(&self, environment: &mut Environment, arguments: &str) {
+        let real_git = std::env::split_paths(&environment.original("PATH").unwrap_or_default())
+            .map(|directory| directory.join("git"))
+            .find(|candidate| candidate.is_file())
+            .expect("git is installed");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$*\" = {} ]; then echo 'fake git failure' >&2; exit 7; fi\nexec {} \"$@\"\n",
+            shell_quote(Path::new(arguments)),
+            shell_quote(&real_git)
+        );
+        self.executable("git", &script);
+        environment.prepend_path(&self.root().join("bin"));
+    }
 }
 
 fn cargo_path(value: Option<OsString>) -> PathBuf {

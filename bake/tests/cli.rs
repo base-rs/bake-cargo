@@ -23,7 +23,7 @@ fn executable_lists_standard_project_tasks() {
     );
     for task in [
         "cargo:release:detect",
-        "cargo:publish:pending",
+        "cargo:release:check",
         "cargo:release:publish",
         "cargo:release:patch",
         "cargo:release:minor",
@@ -159,7 +159,7 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
             let executable = bin.join("gh");
             fs::write(
                 &executable,
-                "#!/bin/sh\nif [ \"$1 $2\" = 'release view' ]; then\n  case \"$3\" in\n    v1.2.4) printf '%s' '{\"tagName\":\"v1.2.4\",\"name\":\"v1.2.4\",\"body\":\"Improvement.\",\"isDraft\":false,\"url\":\"https://github.com/socketry/fixture/releases/tag/v1.2.4\"}'; exit 0 ;;\n    v1.2.5) printf '%s' '{\"tagName\":\"v1.2.5\",\"name\":\"Old title\",\"body\":\"Old notes.\",\"isDraft\":false,\"url\":\"https://github.com/socketry/fixture/releases/tag/v1.2.5\"}'; exit 0 ;;\n  esac\n  echo 'release not found' >&2; exit 1\nfi\nif [ \"$1 $2\" = 'pr create' ]; then printf '%s\\n' \"$@\" >gh-pr-arguments.txt; echo https://github.com/socketry/fixture/pull/1; exit 0; fi\nif [ \"$1 $2\" = 'release create' ] || [ \"$1 $2\" = 'release edit' ]; then printf '%s\\n' \"$@\" >gh-arguments.txt; cat >gh-notes.md; echo \"https://github.com/socketry/fixture/releases/tag/$3\"; exit 0; fi\ncase \"$3 $4\" in\n  'GET users/alice') printf '%s' '{\"id\":42}' ;;\n  'GET repos/socketry/fixture/environments?per_page=100') printf '%s' '{\"environments\":[]}' ;;\n  'GET repos/socketry/fixture/rulesets?per_page=100') printf '%s' '[]' ;;\n  'POST repos/socketry/fixture/rulesets') cat >/dev/null; printf '%s' '{\"id\":7}' ;;\n  'PUT repos/socketry/fixture/environments/crates-io') cat >/dev/null; printf '%s' '{\"name\":\"crates-io\"}' ;;\n  'GET repos/socketry/fixture/environments/crates-io') printf '%s' '{\"protection_rules\":[{\"type\":\"required_reviewers\",\"reviewers\":[{\"type\":\"User\",\"reviewer\":{\"id\":42}}]}]}' ;;\n  'GET repos/socketry/fixture/environments/crates-io/deployment-branch-policies?per_page=100') printf '%s' '{\"branch_policies\":[]}' ;;\n  'POST repos/socketry/fixture/environments/crates-io/deployment-branch-policies') cat >/dev/null; printf '%s' '{\"name\":\"main\",\"type\":\"branch\"}' ;;\n  'GET repos/socketry/fixture/actions/permissions/fork-pr-contributor-approval') printf '%s' '{\"approval_policy\":\"first_time_contributors\"}' ;;\n  'PUT repos/socketry/fixture/actions/permissions/fork-pr-contributor-approval') cat >/dev/null ;;\n  'PATCH repos/socketry/fixture') cat >/dev/null; printf '%s' '{}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
+                "#!/bin/sh\nif [ \"$1 $2\" = 'release view' ]; then\n  case \"$3\" in\n    v1.2.4) printf '%s' '{\"tagName\":\"v1.2.4\",\"name\":\"v1.2.4\",\"body\":\"Improvement.\",\"isDraft\":false,\"url\":\"https://github.com/socketry/fixture/releases/tag/v1.2.4\"}'; exit 0 ;;\n    v1.2.5) printf '%s' '{\"tagName\":\"v1.2.5\",\"name\":\"Old title\",\"body\":\"Old notes.\",\"isDraft\":false,\"url\":\"https://github.com/socketry/fixture/releases/tag/v1.2.5\"}'; exit 0 ;;\n  esac\n  echo 'release not found' >&2; exit 1\nfi\nif [ \"$1 $2\" = 'pr create' ]; then printf '%s\\n' \"$@\" >gh-pr-arguments.txt; echo https://github.com/socketry/fixture/pull/1; exit 0; fi\nif [ \"$1 $2\" = 'release create' ] || [ \"$1 $2\" = 'release edit' ]; then printf '%s\\n' \"$@\" >gh-arguments.txt; cat >gh-notes.md; echo \"https://github.com/socketry/fixture/releases/tag/$3\"; exit 0; fi\ncase \"$3 $4\" in\n  'GET repos/socketry/fixture/environments?per_page=100') printf '%s' '{\"environments\":[]}' ;;\n  'GET repos/socketry/fixture/rulesets?per_page=100') printf '%s' '[]' ;;\n  'POST repos/socketry/fixture/rulesets') cat >/dev/null; printf '%s' '{\"id\":7}' ;;\n  'PUT repos/socketry/fixture/environments/crates-io') cat >/dev/null; printf '%s' '{\"name\":\"crates-io\"}' ;;\n  'GET repos/socketry/fixture/environments/crates-io') printf '%s' '{\"deployment_branch_policy\":{\"protected_branches\":false,\"custom_branch_policies\":true},\"protection_rules\":[]}' ;;\n  'GET repos/socketry/fixture/environments/crates-io/deployment-branch-policies?per_page=100') if [ -e gh-branch-policy ]; then printf '%s' '{\"branch_policies\":[{\"name\":\"main\",\"type\":\"branch\"}]}'; else printf '%s' '{\"branch_policies\":[]}'; fi ;;\n  'POST repos/socketry/fixture/environments/crates-io/deployment-branch-policies') cat >/dev/null; touch gh-branch-policy; printf '%s' '{\"name\":\"main\",\"type\":\"branch\"}' ;;\n  'GET repos/socketry/fixture/actions/permissions/fork-pr-contributor-approval') printf '%s' '{\"approval_policy\":\"first_time_contributors\"}' ;;\n  'PUT repos/socketry/fixture/actions/permissions/fork-pr-contributor-approval') cat >/dev/null ;;\n  'PATCH repos/socketry/fixture') cat >/dev/null; printf '%s' '{}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n",
             )
             .unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -207,7 +207,7 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
     );
     assert!(
         !project
-            .run(&["cargo:publish:pending", "--version", "invalid"])
+            .run(&["cargo:release:check", "--version", "0.1.0", "--sha", ""])
             .status
             .success()
     );
@@ -342,9 +342,11 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
             project.git(&["rev-parse", "--abbrev-ref", "HEAD"]),
             format!("release-{tag}")
         );
-        assert_eq!(
-            project.git(&["log", "-1", "--format=%(trailers:key=Release,valueonly)"]),
-            tag
+        // Raising the version is what makes the commit a release, so it carries no trailer.
+        assert!(
+            !project
+                .git(&["log", "-1", "--format=%B"])
+                .contains("Release:")
         );
         assert_eq!(
             project.git(&["status", "--porcelain", "--untracked-files=no"]),
@@ -357,9 +359,6 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
             .unwrap();
         assert!(pushed.status.success());
         let pr_arguments = fs::read_to_string(project.0.join("gh-pr-arguments.txt")).unwrap();
-        assert!(
-            pr_arguments.ends_with(&format!("Release: {tag}\n\n")),
-            "{pr_arguments}"
-        );
+        assert!(!pr_arguments.contains("Release:"), "{pr_arguments}");
     }
 }

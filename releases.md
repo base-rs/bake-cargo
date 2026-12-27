@@ -1,5 +1,15 @@
 # Releases
 
+## v0.15.0
+
+**Breaking changes**
+
+- Releases need regenerated workflows. After updating, run `cargo bake cargo:setup:workflow --force true`, first running `cargo bake cargo:setup:artifacts --force true --environment NAME --secrets NAME` in the same pull request when the project attaches release artifacts, because the earlier artifacts workflow cannot be called; then run `cargo bake cargo:setup:github:apply`, and again with `--environment NAME` for the signing environment, which restricts each environment to `main` and removes its required reviewers. The setup tasks no longer take `--reviewers`, and `bake.release.reviewers` in Cargo metadata is ignored with a warning. `cargo:publish:pending` is removed, so an earlier `publish.yml` fails until it is regenerated; regenerate the workflows in the same pull request that updates Bake Cargo. The managed branch ruleset now requires its checks to be reported by GitHub Actions, so a `--checks` name reported by another app or as a commit status can no longer be required. `cargo:bootstrap` no longer takes a package. Release commits no longer carry a `Release:` trailer, and `cargo:release:bump` no longer accepts the current version. ([#93](https://github.com/base-rs/bake-cargo/pull/93))
+
+**Changes**
+
+- Publish a release when its pull request merges, with no `Release:` trailer or environment approval. ([#93](https://github.com/base-rs/bake-cargo/pull/93))
+
 ## v0.14.1
 
 - Give every step of the generated release artifacts workflow a timeout, 5 minutes, or 30 for the build, so that a stalled step fails in minutes rather than at its job's timeout. ([#90](https://github.com/base-rs/bake-cargo/pull/90))

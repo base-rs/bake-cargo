@@ -215,7 +215,7 @@ pub mod setup {
     pub mod github {
         use super::super::*;
 
-        /// Show the desired repository rulesets, with a merge queue unless `--merge-queue false`, and the environment, which deploys only from `--branch` and has no required reviewers.
+        /// Show the desired repository rulesets, with a merge queue unless `--merge-queue false`, the environment, which deploys only from `--branch` and has no required reviewers, and the merge settings, listing those whose current value differs.
         #[bake::task]
         #[expect(
             clippy::too_many_arguments,
@@ -248,7 +248,13 @@ pub mod setup {
                 merge_queue,
             };
             let rulesets = github_helpers::plan_rulesets(context, &repository, &setup)?;
-            Ok(github_helpers::setup_plan(&repository, &setup, &rulesets))
+            let merge_settings_changes = github_helpers::plan_merge_settings(context, &repository)?;
+            Ok(github_helpers::setup_plan(
+                &repository,
+                &setup,
+                &rulesets,
+                merge_settings_changes,
+            ))
         }
 
         /// Apply the managed rulesets and create or update the environment.
@@ -912,7 +918,7 @@ mod task_tests {
     #[test]
     fn plans_github_setup_without_reviewers_for_explicit_repositories() {
         let mut environment = Environment::new();
-        let rulesets_gh = "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/fixture/rulesets?per_page=100') printf '%s' '[]' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n";
+        let rulesets_gh = "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/fixture/rulesets?per_page=100') printf '%s' '[]' ;;\n  'GET repos/socketry/fixture') printf '%s' '{\"allow_squash_merge\":true,\"allow_merge_commit\":false,\"allow_rebase_merge\":false,\"squash_merge_commit_title\":\"PR_TITLE\",\"squash_merge_commit_message\":\"PR_BODY\",\"allow_auto_merge\":false}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n";
         // The fixture still names reviewers in `bake.release.reviewers`, which is
         // no longer used: the plan warns and succeeds.
         let project = project();
@@ -950,6 +956,11 @@ mod task_tests {
             plan["branch_ruleset"]["rules"][1]["parameters"]["required_status_checks"][1]["context"],
             "test-result"
         );
+        // The plan reads the repository and shows the merge settings that would change.
+        assert_eq!(
+            plan["merge_settings_changes"],
+            json!({"allow_auto_merge": {"current": false, "desired": true}})
+        );
 
         assert!(
             setup::github::plan(
@@ -986,6 +997,29 @@ mod task_tests {
             .unwrap(),
             plan
         );
+
+        // A failed read of the repository fails the plan.
+        let unreadable = Project::new();
+        unreadable.single_package("fixture", "1.2.3");
+        unreadable.cargo_proxy(&mut environment, None);
+        install_gh(
+            &unreadable,
+            &mut environment,
+            "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/fixture/rulesets?per_page=100') printf '%s' '[]' ;;\n  *) echo repository read denied >&2; exit 1 ;;\nesac\n",
+        );
+        let error = setup::github::plan(
+            &mut unreadable.context(),
+            "socketry/fixture".to_owned(),
+            "main".to_owned(),
+            Some(1),
+            Vec::new(),
+            None,
+            "crates-io".to_owned(),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("repository read denied"), "{error}");
     }
 
     #[test]

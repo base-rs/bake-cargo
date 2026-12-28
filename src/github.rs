@@ -273,6 +273,7 @@ pub(crate) fn setup_plan(
     repository: &Repository,
     setup: &Setup,
     rulesets: &PlannedRulesets,
+    merge_settings_changes: JsonValue,
 ) -> Value {
     let mut environment_settings = environment_payload(setup.wait_timer, None);
     environment_settings["name"] = json!(setup.environment);
@@ -286,7 +287,8 @@ pub(crate) fn setup_plan(
         "environment": environment_settings,
         "fork_pr_contributor_approval": {"approval_policy": fork_approval_policy(None)},
         "merge_settings": merge_settings(),
-        "preservation": "Unless --merge-queue false is passed, the branch ruleset has the merge queue shown above, replacing the parameters of one it had, and the task first checks that a job of a workflow in the checkout that runs on merge_group reports each required check. Existing managed rulesets keep the rules shown above that this task does not set, including, with --merge-queue false, an existing merge queue, set to squash; and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. The environment keeps its wait timer unless --wait-timer is passed, and deploys only from the deployment branches above: the task saves that branch policy and reads it back first, and fails with the environment's required reviewers still in place when it finds another policy. Only then does it remove the required reviewers, because merging a release pull request is the decision to publish. An existing all_external_contributors fork approval policy is preserved.",
+        "merge_settings_changes": merge_settings_changes,
+        "preservation": "Unless --merge-queue false is passed, the branch ruleset has the merge queue shown above, replacing the parameters of one it had, and the task first checks that a job of a workflow in the checkout that runs on merge_group reports each required check. Existing managed rulesets keep the rules shown above that this task does not set, including, with --merge-queue false, an existing merge queue, set to squash; and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. The environment keeps its wait timer unless --wait-timer is passed, and deploys only from the deployment branches above: the task saves that branch policy and reads it back first, and fails with the environment's required reviewers still in place when it finds another policy. Only then does it remove the required reviewers, because merging a release pull request is the decision to publish. An existing all_external_contributors fork approval policy is preserved. The repository's merge settings are saved as shown above; merge_settings_changes lists each one whose current value differs or that GitHub does not report, and is empty when they would not change.",
         "apply": "cargo:setup:github:apply",
     })
 }
@@ -438,7 +440,10 @@ const ALL_EXTERNAL_CONTRIBUTORS: &str = "all_external_contributors";
 // changes from `Breaking:` paragraphs in the commit body, so the repository
 // allows only squash merges and builds the merged commit from the pull
 // request's title and description rather than from the concatenated messages
-// of its review commits.
+// of its review commits. The repository also allows auto-merge, with or
+// without a merge queue: a branch that requires one accepts a pull request
+// only through it, and `gh pr merge` adds one to the queue only by enabling
+// auto-merge; without a queue, `gh pr merge --auto` merges once checks pass.
 fn merge_settings() -> JsonValue {
     json!({
         "allow_squash_merge": true,
@@ -446,7 +451,31 @@ fn merge_settings() -> JsonValue {
         "allow_rebase_merge": false,
         "squash_merge_commit_title": "PR_TITLE",
         "squash_merge_commit_message": "PR_BODY",
+        "allow_auto_merge": true,
     })
+}
+
+/// Read the repository and list each managed merge setting whose current value differs from `merge_settings`.
+pub(crate) fn plan_merge_settings(context: &Context, repository: &Repository) -> Result<JsonValue> {
+    let path = format!("repos/{}", repository.full_name());
+    let current = github_api(context, "GET", &path, None)?;
+    Ok(merge_settings_changes(&current))
+}
+
+/// Each managed merge setting whose value in `current`, a repository as GitHub reports it, differs from `merge_settings`, with its current and desired values. A setting GitHub does not report, which it omits for some tokens, is current as null and listed, so a plan never shows no change for a setting it could not read.
+fn merge_settings_changes(current: &JsonValue) -> JsonValue {
+    let desired = merge_settings();
+    let changes = desired
+        .as_object()
+        .expect("merge settings are an object")
+        .iter()
+        .filter_map(|(name, value)| {
+            let current = current.get(name).unwrap_or(&JsonValue::Null);
+            (current != value)
+                .then(|| (name.clone(), json!({"current": current, "desired": value})))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    JsonValue::Object(changes)
 }
 
 fn apply_merge_settings(context: &Context, repository: &Repository) -> Result<JsonValue> {
@@ -1578,6 +1607,7 @@ mod tests {
                 ..unqueued()
             },
             &rulesets,
+            json!({"allow_auto_merge": {"current": false, "desired": true}}),
         );
 
         assert_eq!(plan["repository"], "socketry/example");
@@ -1612,7 +1642,12 @@ mod tests {
                 "allow_rebase_merge": false,
                 "squash_merge_commit_title": "PR_TITLE",
                 "squash_merge_commit_message": "PR_BODY",
+                "allow_auto_merge": true,
             })
+        );
+        assert_eq!(
+            plan["merge_settings_changes"],
+            json!({"allow_auto_merge": {"current": false, "desired": true}})
         );
         let preservation = plan["preservation"].as_str().unwrap();
         assert!(
@@ -1627,6 +1662,12 @@ mod tests {
             preservation.contains("Only then does it remove the required reviewers"),
             "{preservation}"
         );
+        assert!(
+            preservation.contains(
+                    "merge_settings_changes lists each one whose current value differs or that GitHub does not report"
+                ),
+            "{preservation}"
+        );
         assert_eq!(plan["apply"], "cargo:setup:github:apply");
 
         let plan = setup_plan(
@@ -1637,6 +1678,7 @@ mod tests {
                 ..unqueued()
             },
             &rulesets,
+            json!({}),
         );
         assert_eq!(
             plan["environment"],
@@ -1645,6 +1687,37 @@ mod tests {
                 "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true},
                 "deployment_branches": ["release"],
                 "required_reviewers": [],
+            })
+        );
+    }
+
+    #[test]
+    fn lists_only_the_merge_settings_that_differ() {
+        // A repository as GitHub reports it, with unmanaged fields too.
+        let mut current = json!({
+            "full_name": "socketry/example",
+            "allow_squash_merge": true,
+            "allow_merge_commit": false,
+            "allow_rebase_merge": false,
+            "squash_merge_commit_title": "PR_TITLE",
+            "squash_merge_commit_message": "PR_BODY",
+            "allow_auto_merge": true,
+            "delete_branch_on_merge": false,
+        });
+        assert_eq!(merge_settings_changes(&current), json!({}));
+
+        current["allow_auto_merge"] = json!(false);
+        current["allow_merge_commit"] = json!(true);
+        current
+            .as_object_mut()
+            .unwrap()
+            .remove("squash_merge_commit_message");
+        assert_eq!(
+            merge_settings_changes(&current),
+            json!({
+                "allow_auto_merge": {"current": false, "desired": true},
+                "allow_merge_commit": {"current": true, "desired": false},
+                "squash_merge_commit_message": {"current": null, "desired": "PR_BODY"},
             })
         );
     }
@@ -1888,6 +1961,7 @@ esac
                 "allow_rebase_merge": false,
                 "squash_merge_commit_title": "PR_TITLE",
                 "squash_merge_commit_message": "PR_BODY",
+                "allow_auto_merge": true,
             })
         );
         assert_eq!(result["merge_settings"], merge_settings_body);

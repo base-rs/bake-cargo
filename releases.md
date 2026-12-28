@@ -1,5 +1,16 @@
 # Releases
 
+## v0.16.0
+
+**Breaking changes**
+
+- the tasks add a merge queue by default, and a managed branch ruleset that already has one gets the standard parameters. Nothing in base-rs changes, because base-markdown's and tomori's queues already use them. The tasks also refuse a required check that no job reports in a workflow that runs on `merge_group`. With the default `--checks`, that includes a project without a `test-result` job. Add `merge_group: {types: [checks_requested]}` to the `on:` of `test.yml` and any other workflow with a required job (the generated `publish.yml` has it), or pass `--checks` for the checks its jobs report, merge that, then run the setup again from an up-to-date checkout. Only a repository that cannot have a merge queue, such as one owned by a user or a private repository on a plan without merge queues, should pass `--merge-queue false`. ([#96](https://github.com/base-rs/bake-cargo/pull/96))
+
+**Changes**
+
+- Give the branch ruleset a merge queue by default in `cargo:setup:github:apply`. ([#96](https://github.com/base-rs/bake-cargo/pull/96))
+- Update serde to 1.0.230, replacing the yanked 1.0.229. ([#95](https://github.com/base-rs/bake-cargo/pull/95))
+
 ## v0.15.0
 
 **Breaking changes**

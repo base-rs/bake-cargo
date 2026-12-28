@@ -264,12 +264,13 @@ fn update_workspace_version(
     current: Version,
     target: Version,
 ) -> Result<()> {
+    // Cargo also accepts `workspace` and `workspace.package` as inline tables.
     let Some(version) = document
-        .get("workspace")
-        .and_then(Item::as_table)
-        .and_then(|workspace| workspace.get("package"))
-        .and_then(Item::as_table)
-        .and_then(|package| package.get("version"))
+        .get_mut("workspace")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|workspace| workspace.get_mut("package"))
+        .and_then(Item::as_table_like_mut)
+        .and_then(|package| package.get_mut("version"))
     else {
         return Ok(());
     };
@@ -278,7 +279,7 @@ fn update_workspace_version(
             "[workspace.package].version is not the expected workspace version {current}"
         )));
     }
-    document["workspace"]["package"]["version"] = value(target.to_string());
+    *version = value(target.to_string());
     Ok(())
 }
 
@@ -740,6 +741,14 @@ mod tests {
             .parse()
             .unwrap();
         assert!(update_workspace_version(&mut wrong_workspace_version, current, target).is_err());
+        for source in [
+            "[workspace]\npackage = { version = \"1.2.3\", edition = \"2024\" }\n",
+            "workspace = { package = { version = \"1.2.3\", edition = \"2024\" } }\n",
+        ] {
+            let mut inline: DocumentMut = source.parse().unwrap();
+            update_workspace_version(&mut inline, current, target).unwrap();
+            assert_eq!(inline.to_string(), source.replace("1.2.3", "1.2.4"));
+        }
 
         let source = "[dependencies.alias]\npackage = \"second\"\nversion = \"1.2.3\"\npath = \"second\"\n\n[dev-dependencies]\nsecond = { version = \"1.2.3\", path = \"second\" }\n\n[build-dependencies]\nsecond = { version = \"1.2.3\", path = \"second\" }\n";
         let mut document: DocumentMut = source.parse().unwrap();

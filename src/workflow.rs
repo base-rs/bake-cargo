@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::cargo_support::{WorkspacePackage, run_cargo_arguments, workspace_packages};
 use crate::crates_io::Status;
@@ -556,11 +556,12 @@ pub(crate) fn previous_versions(context: &Context, base: &str) -> Result<Option<
         return Ok(None);
     };
     let root_document = parse_manifest(&root_source, "previous workspace Cargo.toml")?;
+    // Cargo also accepts `workspace` and `workspace.package` as inline tables.
     let previous_workspace_package = root_document
         .get("workspace")
-        .and_then(Item::as_table)
+        .and_then(Item::as_table_like)
         .and_then(|workspace| workspace.get("package"))
-        .and_then(Item::as_table);
+        .and_then(Item::as_table_like);
     let previous_workspace_version = previous_workspace_package
         .and_then(|package| package.get("version"))
         .and_then(Item::as_str)
@@ -648,8 +649,8 @@ fn package_version(document: &DocumentMut, workspace_version: Option<&str>) -> O
     None
 }
 
-/// Whether a manifest lets its package publish to crates.io, read as `cargo metadata` reads `publish`: absent or `true` allows it, `false` does not, a list of registries must name `crates-io`, and `publish.workspace = true` takes `[workspace.package]`'s setting. As for the inherited version, an inline `[workspace.package]` table is not read, so `workspace_package` is `None` for it and an inherited setting counts as publishable.
-fn publishable(document: &DocumentMut, workspace_package: Option<&Table>) -> bool {
+/// Whether a manifest lets its package publish to crates.io, read as `cargo metadata` reads `publish`: absent or `true` allows it, `false` does not, a list of registries must name `crates-io`, and `publish.workspace = true` takes `[workspace.package]`'s setting. When `workspace_package` is `None`, an inherited setting counts as publishable.
+fn publishable(document: &DocumentMut, workspace_package: Option<&dyn TableLike>) -> bool {
     let Some(mut publish) = document
         .get("package")
         .and_then(Item::as_table_like)
@@ -2312,8 +2313,8 @@ mod tests {
         let publishing = workspace("[workspace.package]\npublish = [\"crates-io\"]\n");
         let private = workspace("[workspace.package]\npublish = false\n");
         let unset = workspace("[workspace.package]\nversion = \"1.0.0\"\n");
-        fn package(document: &DocumentMut) -> Option<&Table> {
-            document["workspace"]["package"].as_table()
+        fn package(document: &DocumentMut) -> Option<&dyn TableLike> {
+            document["workspace"]["package"].as_table_like()
         }
 
         for (publish, workspace_package, expected) in [
@@ -2378,6 +2379,126 @@ mod tests {
             previous_versions(&context(&project), &base).unwrap(),
             Some("0.8.0".to_owned())
         );
+    }
+
+    /// A root manifest whose `[workspace.package]` holds `fields`, as a table (`layout` 0), as an inline `package` table under `[workspace]` (1), or inside an inline `workspace` table (2).
+    fn workspace_manifest(layout: usize, fields: &[&str]) -> String {
+        let members = "members = [\"first\", \"second\"]";
+        match layout {
+            0 => format!(
+                "[workspace]\n{members}\nresolver = \"3\"\n\n[workspace.package]\n{}\n",
+                fields.join("\n")
+            ),
+            1 => format!(
+                "[workspace]\n{members}\nresolver = \"3\"\npackage = {{ {} }}\n",
+                fields.join(", ")
+            ),
+            _ => format!(
+                "workspace = {{ {members}, resolver = \"3\", package = {{ {} }} }}\n",
+                fields.join(", ")
+            ),
+        }
+    }
+
+    #[test]
+    fn reads_the_base_workspace_package_in_every_layout_that_cargo_accepts() {
+        let mut environment = Environment::new();
+        let inherited = "version.workspace = true\n";
+        let version = "version = \"0.8.0\"";
+        let edition = "edition = \"2024\"";
+
+        for layout in 0..3 {
+            // A project whose base's root manifest is in `layout`, and a commit that makes it `two_package_workspace(changed)`, keeping the root manifest's layout, with the notes for `release`; without `changed`, the commit changes nothing.
+            let change = |environment: &mut Environment,
+                          fields: &[&str],
+                          base: (&str, &str),
+                          changed: Option<(&str, &str, &str)>,
+                          release: Option<&str>| {
+                let project = Project::new();
+                project.write("releases.md", "# Releases\n");
+                two_package_workspace(&project, ("0.8.0", base.0, base.1));
+                project.write("Cargo.toml", &workspace_manifest(layout, fields));
+                prepare_workspace(&project, environment);
+                initialize_git(&project, false);
+                environment.remove("GITHUB_OUTPUT");
+                if let Some(changed) = changed {
+                    two_package_workspace(&project, changed);
+                    let version = format!("version = {:?}", changed.0);
+                    project.write(
+                        "Cargo.toml",
+                        &workspace_manifest(layout, &[&version, edition]),
+                    );
+                }
+                if let Some(tag) = release {
+                    prepare_notes(&project, tag);
+                }
+                let sha = commit_message(&project, "Change the workspace.");
+                (project, sha)
+            };
+
+            // Every package inherits the base's version, which is unchanged, so it is not released again.
+            let (project, sha) = change(
+                &mut environment,
+                &[version, edition],
+                (inherited, inherited),
+                Some(("0.8.0", inherited, inherited)),
+                None,
+            );
+            assert_eq!(
+                detect(&project, "", &sha).unwrap(),
+                json!({"release": false, "version": ""}),
+                "layout {layout}"
+            );
+
+            // When it rises, the release commit raises the version that the packages inherited, so it can be published.
+            let (project, sha) = change(
+                &mut environment,
+                &[version, edition],
+                (inherited, inherited),
+                Some(("0.9.0", inherited, inherited)),
+                Some("v0.9.0"),
+            );
+            assert_eq!(
+                detect(&project, "", &sha).unwrap(),
+                json!({"release": true, "version": "0.9.0"}),
+                "layout {layout}"
+            );
+            assert_eq!(
+                release_commit_version(&context(&project), &sha).unwrap(),
+                Some(Version::parse("0.9.0").unwrap()),
+                "layout {layout}"
+            );
+
+            // An explicit version beside an inherited one is compared with it.
+            let (project, sha) = change(
+                &mut environment,
+                &[version, edition],
+                (inherited, "version = \"0.7.0\"\n"),
+                Some(("0.8.0", inherited, inherited)),
+                None,
+            );
+            let error = detect(&project, "", &sha).unwrap_err().to_string();
+            assert!(
+                error.contains(
+                    "previous publishable packages did not share one version: 0.7.0, 0.8.0"
+                ),
+                "layout {layout}: {error}"
+            );
+
+            // A package that inherits `publish = false` is left out of the comparison, so the inherited version of the other one is not released again.
+            let (project, sha) = change(
+                &mut environment,
+                &[version, edition, "publish = false"],
+                ("version = \"0.5.0\"\npublish.workspace = true\n", inherited),
+                None,
+                None,
+            );
+            assert_eq!(
+                detect(&project, "", &sha).unwrap(),
+                json!({"release": false, "version": ""}),
+                "layout {layout}"
+            );
+        }
     }
 
     #[test]

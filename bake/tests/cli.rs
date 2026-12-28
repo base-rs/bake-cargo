@@ -224,9 +224,19 @@ fn executable_runs_release_tasks_in_a_temporary_project() {
         project.run(&["cargo:setup:workflow"]),
         "cargo:setup:workflow",
     );
+    // The generated publish workflow reports `check` in the merge queue; the project's own test workflow reports `test-result`.
+    fs::write(
+        root.join(".github/workflows/test.yml"),
+        "on:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\njobs:\n  test-result:\n    runs-on: ubuntu-latest\n",
+    )
+    .unwrap();
     let plan = project.run_with_fake_gh(&["cargo:setup:github:plan", "::", "output:json"]);
     let plan_output = String::from_utf8_lossy(&plan.stdout).into_owned();
     assert_success(plan, "cargo:setup:github:plan");
+    assert!(
+        plan_output.contains("\"type\": \"merge_queue\""),
+        "{plan_output}"
+    );
     // Maintainers merge their own pull requests once checks pass by default.
     assert!(
         plan_output.contains("\"required_approving_review_count\": 0"),

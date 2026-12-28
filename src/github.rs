@@ -6,6 +6,8 @@ use serde_json::{Value as JsonValue, json};
 use std::io::Write;
 use std::process::{ChildStdin, Output, Stdio};
 
+use crate::merge_queue;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Repository {
     pub owner: String,
@@ -150,6 +152,16 @@ pub(crate) struct PlannedRuleset {
     pub payload: JsonValue,
 }
 
+/// The settings `cargo:setup:github:plan` shows and `cargo:setup:github:apply` saves, from their options, with the required checks already defaulted.
+pub(crate) struct Setup<'options> {
+    pub branch: &'options str,
+    pub approvals: Option<u32>,
+    pub checks: &'options [String],
+    pub wait_timer: Option<u32>,
+    pub environment: &'options str,
+    pub merge_queue: bool,
+}
+
 /// The managed branch and tag rulesets, built from the requested settings and the repository's existing rulesets.
 #[derive(Debug)]
 pub(crate) struct PlannedRulesets {
@@ -159,14 +171,22 @@ pub(crate) struct PlannedRulesets {
 
 /// Read the existing managed rulesets and build the ones to save.
 ///
-/// When `approvals` is `None`, an existing branch ruleset keeps its required approvals, and a new one requires none. Rules the managed rulesets do not set, such as a merge queue, are kept from the existing rulesets.
+/// When `approvals` is `None`, an existing branch ruleset keeps its required approvals, and a new one requires none. With `merge_queue`, the branch ruleset has the standard merge queue, replacing any it had, after checking that a job in the queue reports every required check; without it, the ruleset gains none. Rules the managed rulesets do not set, such as a merge queue without `merge_queue`, are kept from the existing rulesets.
 pub(crate) fn plan_rulesets(
     context: &Context,
     repository: &Repository,
-    branch: &str,
-    approvals: Option<u32>,
-    checks: &[String],
+    setup: &Setup,
 ) -> Result<PlannedRulesets> {
+    let Setup {
+        branch,
+        approvals,
+        checks,
+        merge_queue,
+        ..
+    } = *setup;
+    if merge_queue {
+        merge_queue::require_reported_checks(context.root(), checks)?;
+    }
     let tag_prefix = crate::release_tag::tag_prefix(context)?;
     let existing_branch =
         existing_ruleset(context, repository, BRANCH_RULESET, FORMER_BRANCH_RULESETS)?;
@@ -175,13 +195,17 @@ pub(crate) fn plan_rulesets(
     let approvals = approvals
         .or_else(|| existing_approvals(existing_branch_rules))
         .unwrap_or(0);
+    let mut desired = branch_ruleset(branch, approvals, checks);
+    if merge_queue {
+        desired["rules"]
+            .as_array_mut()
+            .expect("managed rulesets list their rules")
+            .push(merge_queue::rule());
+    }
     Ok(PlannedRulesets {
         branch: PlannedRuleset {
             id: existing_branch.as_ref().map(|(id, _)| *id),
-            payload: merge_ruleset(
-                branch_ruleset(branch, approvals, checks),
-                existing_branch_rules,
-            ),
+            payload: merge_ruleset(desired, existing_branch_rules),
         },
         tag: PlannedRuleset {
             id: existing_tag.as_ref().map(|(id, _)| *id),
@@ -247,14 +271,12 @@ fn merge_ruleset(mut desired: JsonValue, existing: Option<&JsonValue>) -> JsonVa
 
 pub(crate) fn setup_plan(
     repository: &Repository,
-    branch: &str,
+    setup: &Setup,
     rulesets: &PlannedRulesets,
-    wait_timer: Option<u32>,
-    environment: &str,
 ) -> Value {
-    let mut environment_settings = environment_payload(wait_timer, None);
-    environment_settings["name"] = json!(environment);
-    environment_settings["deployment_branches"] = json!([branch]);
+    let mut environment_settings = environment_payload(setup.wait_timer, None);
+    environment_settings["name"] = json!(setup.environment);
+    environment_settings["deployment_branches"] = json!([setup.branch]);
     environment_settings["required_reviewers"] = json!([]);
 
     json!({
@@ -264,7 +286,7 @@ pub(crate) fn setup_plan(
         "environment": environment_settings,
         "fork_pr_contributor_approval": {"approval_policy": fork_approval_policy(None)},
         "merge_settings": merge_settings(),
-        "preservation": "Existing managed rulesets keep the rules shown above that this task does not set, such as a merge queue, which is set to squash, and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. The environment keeps its wait timer unless --wait-timer is passed, and deploys only from the deployment branches above: the task saves that branch policy and reads it back first, and fails with the environment's required reviewers still in place when it finds another policy. Only then does it remove the required reviewers, because merging a release pull request is the decision to publish. An existing all_external_contributors fork approval policy is preserved.",
+        "preservation": "Unless --merge-queue false is passed, the branch ruleset has the merge queue shown above, replacing the parameters of one it had, and the task first checks that a job of a workflow in the checkout that runs on merge_group reports each required check. Existing managed rulesets keep the rules shown above that this task does not set, including, with --merge-queue false, an existing merge queue, set to squash; and the branch ruleset keeps its required approvals unless --approvals is passed. Their conditions, bypass actors, and the rules this task sets, including the required status checks, are replaced with those shown above, so a ruleset saved by an older version or edited by hand gains the administrator pull request bypass and the release tag update rule. The environment keeps its wait timer unless --wait-timer is passed, and deploys only from the deployment branches above: the task saves that branch policy and reads it back first, and fails with the environment's required reviewers still in place when it finds another policy. Only then does it remove the required reviewers, because merging a release pull request is the decision to publish. An existing all_external_contributors fork approval policy is preserved.",
         "apply": "cargo:setup:github:apply",
     })
 }
@@ -474,12 +496,14 @@ fn existing_environment(
 pub(crate) fn apply_setup(
     context: &Context,
     repository: &Repository,
-    branch: &str,
-    approvals: Option<u32>,
-    checks: &[String],
-    wait_timer: Option<u32>,
-    environment: &str,
+    setup: &Setup,
 ) -> Result<Value> {
+    let Setup {
+        branch,
+        wait_timer,
+        environment,
+        ..
+    } = *setup;
     let names = crate::cargo_support::workspace_packages(context)?
         .into_iter()
         .map(|package| package.name)
@@ -490,9 +514,18 @@ pub(crate) fn apply_setup(
         ));
     }
     let existing_environment = existing_environment(context, repository, environment)?;
-    let rulesets = plan_rulesets(context, repository, branch, approvals, checks)?;
+    let rulesets = plan_rulesets(context, repository, setup)?;
 
-    let branch_result = save_ruleset(context, repository, &rulesets.branch)?;
+    let branch_result = save_ruleset(context, repository, &rulesets.branch).map_err(|error| {
+        if setup.merge_queue {
+            Error::new(format!(
+                "{error}; if GitHub refused the merge queue, this repository may not offer one; {}",
+                merge_queue::OPT_OUT
+            ))
+        } else {
+            error
+        }
+    })?;
     let tag_result = save_ruleset(context, repository, &rulesets.tag)?;
     let environment_path = format!(
         "repos/{}/environments/{}",
@@ -1275,6 +1308,20 @@ mod tests {
         );
     }
 
+    /// The setup of `main` with the `check` required check and no merge queue, which the tests vary.
+    fn unqueued() -> Setup<'static> {
+        static CHECKS: std::sync::LazyLock<Vec<String>> =
+            std::sync::LazyLock::new(|| vec!["check".to_owned()]);
+        Setup {
+            branch: "main",
+            approvals: None,
+            checks: &CHECKS,
+            wait_timer: None,
+            environment: "crates-io",
+            merge_queue: false,
+        }
+    }
+
     /// GitHub's details of a branch ruleset with a merge queue and one required approval, as saved by an earlier setup that also allowed rebase merges.
     fn existing_branch_ruleset_with_merge_queue() -> JsonValue {
         json!({
@@ -1330,8 +1377,11 @@ mod tests {
         };
         let checks = effective_checks(&[]);
 
-        let rulesets =
-            plan_rulesets(&project.context(), &repository, "main", None, &checks).unwrap();
+        let unqueued = Setup {
+            checks: &checks,
+            ..unqueued()
+        };
+        let rulesets = plan_rulesets(&project.context(), &repository, &unqueued).unwrap();
         assert_eq!(rulesets.branch.id, Some(42));
         assert_eq!(rulesets.tag.id, Some(43));
         let mut expected = branch_ruleset("main", 1, &checks);
@@ -1353,13 +1403,73 @@ mod tests {
         );
 
         // An explicit approval count replaces the existing one; the merge queue stays.
-        let rulesets =
-            plan_rulesets(&project.context(), &repository, "main", Some(0), &checks).unwrap();
+        let approved = Setup {
+            approvals: Some(0),
+            ..unqueued
+        };
+        let rulesets = plan_rulesets(&project.context(), &repository, &approved).unwrap();
         assert_eq!(
             rulesets.branch.payload["rules"][0]["parameters"]["required_approving_review_count"],
             0
         );
         assert_eq!(rulesets.branch.payload["rules"][3]["type"], "merge_queue");
+    }
+
+    #[test]
+    fn plans_the_standard_merge_queue_in_place_of_an_existing_one() {
+        let mut environment = Environment::new();
+        let project = Project::new();
+        project.single_package("fixture", "1.2.3");
+        project.cargo_proxy(&mut environment, None);
+        let mut existing = existing_branch_ruleset_with_merge_queue();
+        existing["rules"][3]["parameters"]["merge_method"] = json!("MERGE");
+        existing["rules"][3]["parameters"]["max_entries_to_build"] = json!(2);
+        with_fake_gh(
+            &project,
+            &mut environment,
+            &format!(
+                "#!/bin/sh\ncase \"$3 $4\" in\n  'GET repos/socketry/example/rulesets?per_page=100') printf '%s' '[{{\"name\":\"bake-cargo checks\",\"id\":42}}]' ;;\n  'GET repos/socketry/example/rulesets/42') printf '%s' '{existing}' ;;\n  *) echo unexpected-request >&2; exit 1 ;;\nesac\n"
+            ),
+        );
+        let repository = Repository {
+            owner: "socketry".to_owned(),
+            name: "example".to_owned(),
+        };
+        let queues = |rulesets: &PlannedRulesets| {
+            rulesets.branch.payload["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|rule| rule["type"] == "merge_queue")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let queued = Setup {
+            merge_queue: true,
+            ..unqueued()
+        };
+
+        // The workflows are checked first, so a refusal makes no request.
+        let error = plan_rulesets(&project.context(), &repository, &queued)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("runs on merge_group reports \"check\""),
+            "{error}"
+        );
+
+        project.write(
+            ".github/workflows/publish.yml",
+            "on: [pull_request, merge_group]\njobs:\n  check:\n",
+        );
+        let rulesets = plan_rulesets(&project.context(), &repository, &queued).unwrap();
+        assert_eq!(queues(&rulesets), [merge_queue::rule()]);
+
+        // Without a queue, the existing one is kept, set to squash.
+        let rulesets = plan_rulesets(&project.context(), &repository, &unqueued()).unwrap();
+        let kept = &queues(&rulesets)[0]["parameters"];
+        assert_eq!(kept["merge_method"], "SQUASH");
+        assert_eq!(kept["max_entries_to_build"], 2);
     }
 
     #[test]
@@ -1377,14 +1487,7 @@ mod tests {
             owner: "socketry".to_owned(),
             name: "example".to_owned(),
         };
-        let rulesets = plan_rulesets(
-            &project.context(),
-            &repository,
-            "main",
-            None,
-            &["check".to_owned()],
-        )
-        .unwrap();
+        let rulesets = plan_rulesets(&project.context(), &repository, &unqueued()).unwrap();
         assert_eq!(rulesets.branch.id, None);
         assert_eq!(rulesets.tag.id, None);
         assert_eq!(
@@ -1468,7 +1571,14 @@ mod tests {
                 payload: tag_ruleset("base-v"),
             },
         };
-        let plan = setup_plan(&repository, "main", &rulesets, Some(10), "crates-io");
+        let plan = setup_plan(
+            &repository,
+            &Setup {
+                wait_timer: Some(10),
+                ..unqueued()
+            },
+            &rulesets,
+        );
 
         assert_eq!(plan["repository"], "socketry/example");
         assert!(plan.get("reviewers").is_none());
@@ -1519,7 +1629,15 @@ mod tests {
         );
         assert_eq!(plan["apply"], "cargo:setup:github:apply");
 
-        let plan = setup_plan(&repository, "release", &rulesets, None, "production");
+        let plan = setup_plan(
+            &repository,
+            &Setup {
+                branch: "release",
+                environment: "production",
+                ..unqueued()
+            },
+            &rulesets,
+        );
         assert_eq!(
             plan["environment"],
             json!({
@@ -1599,19 +1717,45 @@ esac
         project
     }
 
-    fn apply_example(project: &Project, wait_timer: Option<u32>) -> Result<Value> {
+    /// Apply the setup to `socketry/example` with one required approval and the `check` required check.
+    fn apply_with(project: &Project, wait_timer: Option<u32>, merge_queue: bool) -> Result<Value> {
         apply_setup(
             &project.context(),
             &Repository {
                 owner: "socketry".to_owned(),
                 name: "example".to_owned(),
             },
-            "main",
-            Some(1),
-            &["check".to_owned()],
-            wait_timer,
-            "crates-io",
+            &Setup {
+                approvals: Some(1),
+                wait_timer,
+                merge_queue,
+                ..unqueued()
+            },
         )
+    }
+
+    fn apply_example(project: &Project, wait_timer: Option<u32>) -> Result<Value> {
+        apply_with(project, wait_timer, false)
+    }
+
+    #[test]
+    fn suggests_the_opt_out_when_saving_a_merge_queue_fails() {
+        let mut environment = Environment::new();
+        environment.set("BAKE_TEST_SETUP_FAILURE", "ruleset-save-1");
+        let project = setup_project(&mut environment, &[]);
+        project.write(
+            ".github/workflows/publish.yml",
+            "on: [pull_request, merge_group]\njobs:\n  check:\n",
+        );
+        let error = apply_with(&project, None, true).unwrap_err().to_string();
+        assert!(
+            error.contains("injected failure; if GitHub refused the merge queue, this repository may not offer one"),
+            "{error}"
+        );
+        assert!(error.ends_with("pass --merge-queue false"), "{error}");
+
+        let error = apply_example(&project, None).unwrap_err().to_string();
+        assert!(!error.contains("merge queue"), "{error}");
     }
 
     fn requested(project: &Project, name: &str) -> JsonValue {
@@ -2188,11 +2332,10 @@ esac
             apply_setup(
                 &project.context(),
                 &repository,
-                "main",
-                Some(1),
-                &["check".to_owned()],
-                None,
-                "crates-io",
+                &Setup {
+                    approvals: Some(1),
+                    ..unqueued()
+                },
             )
             .unwrap_err()
             .to_string()

@@ -65,6 +65,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "ureq",
+ "yaml-rust2",
 ]
 
 [[package]]

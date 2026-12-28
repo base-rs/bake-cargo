@@ -30,6 +30,7 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 ureq = { version = "2.12", features = ["json"] }
 tempfile = "3.27"
 toml_edit = "0.25"
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [patch.crates-io]
 bake-cargo = { path = "." }

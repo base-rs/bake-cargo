@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::cargo_support::{WorkspacePackage, run_cargo_arguments, workspace_packages};
 use crate::crates_io::Status;
@@ -16,7 +16,7 @@ use crate::version_support::{Version, workspace_version};
 
 /// Detect whether the checked-out commit raises the workspace version, which makes it a release, and validate the release.
 ///
-/// The version is compared with `--base`, by default the checked-out commit's first parent: the target branch for a pull request's merge candidate, the change ahead of it in a merge queue, or the previous commit on the branch for a merged commit. A commit with no parent, or whose base has none of the packages, is compared with 0.0.0, so a new code base's 0.0.0 is never a release. A lower version fails, and an unchanged one is not a release. A release needs a `releases.md` heading for its tag and the notes generated from the branch's history, and its tag may already exist only at `--sha`, the commit it will name. Writes the `release` and `version` GitHub outputs.
+/// The version is compared with `--base`, by default the checked-out commit's first parent: the target branch for a pull request's merge candidate, the change ahead of it in a merge queue, or the previous commit on the branch for a merged commit. Of the packages that are publishable now and exist at the base, only those that the base could already publish are compared, or all of them when it could publish none, so making a package publishable at the workspace's version does not by itself make a release. A commit with no parent, or whose base has none of the packages, is compared with 0.0.0, so a new code base's 0.0.0 is never a release. A lower version fails, and an unchanged one is not a release. A release needs a `releases.md` heading for its tag and the notes generated from the branch's history, and its tag may already exist only at `--sha`, the commit it will name. Writes the `release` and `version` GitHub outputs.
 #[bake::task(name = "cargo:release:detect")]
 pub fn detect_release(
     context: &mut Context,
@@ -71,7 +71,7 @@ pub fn detect_release(
     append_release_outputs(true, &version, append_github_output)
 }
 
-/// `current` when it is higher than the shared version at `base`, or than 0.0.0 when there is no base or the base has none of the packages; `None` when it is unchanged. A lower version is an error.
+/// `current` when it is higher than the shared version at `base` of the packages compared that `base` could publish (of all of them, when it could publish none), or than 0.0.0 when there is no base or the base has none of the packages; `None` when it is unchanged. A lower version is an error.
 fn raised_version(
     context: &Context,
     current: Version,
@@ -556,16 +556,19 @@ pub(crate) fn previous_versions(context: &Context, base: &str) -> Result<Option<
         return Ok(None);
     };
     let root_document = parse_manifest(&root_source, "previous workspace Cargo.toml")?;
-    let previous_workspace_version = root_document
+    let previous_workspace_package = root_document
         .get("workspace")
         .and_then(Item::as_table)
         .and_then(|workspace| workspace.get("package"))
-        .and_then(Item::as_table)
+        .and_then(Item::as_table);
+    let previous_workspace_version = previous_workspace_package
         .and_then(|package| package.get("version"))
         .and_then(Item::as_str)
         .map(str::to_owned);
 
+    // The packages that the base could publish carry its released version. When it could publish none of them, all are compared, so that the version keeps an anchor.
     let mut versions = Vec::new();
+    let mut publishable_versions = Vec::new();
     for package in workspace_packages(context)? {
         let manifest = Path::new(&package.manifest_path);
         let relative = manifest.strip_prefix(&root).map_err(|_| {
@@ -586,8 +589,14 @@ pub(crate) fn previous_versions(context: &Context, base: &str) -> Result<Option<
             continue;
         }
         if let Some(version) = package_version(&document, previous_workspace_version.as_deref()) {
+            if publishable(&document, previous_workspace_package) {
+                publishable_versions.push(version.clone());
+            }
             versions.push(version);
         }
+    }
+    if !publishable_versions.is_empty() {
+        versions = publishable_versions;
     }
 
     let unique: std::collections::BTreeSet<_> = versions.into_iter().collect();
@@ -632,15 +641,45 @@ fn package_version(document: &DocumentMut, workspace_version: Option<&str>) -> O
         return Some(version.to_owned());
     }
 
-    let inherits_workspace_version = match version.as_table_like() {
-        Some(table) => table.get("workspace").and_then(Item::as_bool) == Some(true),
-        None => false,
-    };
-    if inherits_workspace_version {
+    if inherits_workspace(version) {
         return workspace_version.map(str::to_owned);
     }
 
     None
+}
+
+/// Whether a manifest lets its package publish to crates.io, read as `cargo metadata` reads `publish`: absent or `true` allows it, `false` does not, a list of registries must name `crates-io`, and `publish.workspace = true` takes `[workspace.package]`'s setting. As for the inherited version, an inline `[workspace.package]` table is not read, so `workspace_package` is `None` for it and an inherited setting counts as publishable.
+fn publishable(document: &DocumentMut, workspace_package: Option<&Table>) -> bool {
+    let Some(mut publish) = document
+        .get("package")
+        .and_then(Item::as_table_like)
+        .and_then(|package| package.get("publish"))
+    else {
+        return true;
+    };
+    if inherits_workspace(publish) {
+        match workspace_package.and_then(|package| package.get("publish")) {
+            Some(inherited) => publish = inherited,
+            None => return true,
+        }
+    }
+    if let Some(publish) = publish.as_bool() {
+        return publish;
+    }
+    match publish.as_array() {
+        Some(registries) => registries
+            .iter()
+            .any(|registry| registry.as_str() == Some("crates-io")),
+        None => true,
+    }
+}
+
+/// Whether a manifest field is `{ workspace = true }`, taking its value from `[workspace.package]`.
+fn inherits_workspace(field: &Item) -> bool {
+    match field.as_table_like() {
+        Some(table) => table.get("workspace").and_then(Item::as_bool) == Some(true),
+        None => false,
+    }
 }
 
 fn create_release_tag(context: &Context, tag: &str, sha: &str) -> Result<()> {
@@ -2075,6 +2114,269 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("did not share one version")
+        );
+    }
+
+    /// A workspace at `version` with packages `first` and `second`, whose manifests end with the given lines.
+    fn two_package_workspace(project: &Project, (version, first, second): (&str, &str, &str)) {
+        project.write(
+            "Cargo.toml",
+            &format!("[workspace]\nmembers = [\"first\", \"second\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = {version:?}\nedition = \"2024\"\n"),
+        );
+        for (name, lines) in [("first", first), ("second", second)] {
+            project.write(
+                format!("{name}/Cargo.toml"),
+                &format!("[package]\nname = {name:?}\nedition.workspace = true\n{lines}"),
+            );
+            project.write(format!("{name}/src/lib.rs"), "// fixture\n");
+        }
+    }
+
+    /// A project whose base commit is `two_package_workspace(base)`, changed to `two_package_workspace(changed)` and committed, with the notes for `release` when it is a release.
+    fn changed_workspace(
+        environment: &mut Environment,
+        base: (&str, &str, &str),
+        changed: (&str, &str, &str),
+        release: Option<&str>,
+    ) -> (Project, String) {
+        let project = Project::new();
+        project.write("releases.md", "# Releases\n");
+        two_package_workspace(&project, base);
+        prepare_workspace(&project, environment);
+        initialize_git(&project, false);
+        environment.remove("GITHUB_OUTPUT");
+        two_package_workspace(&project, changed);
+        if let Some(tag) = release {
+            prepare_notes(&project, tag);
+        }
+        let sha = commit_message(&project, "Change the publishable packages.");
+        (project, sha)
+    }
+
+    #[test]
+    fn compares_only_the_packages_that_the_base_could_publish() {
+        let mut environment = Environment::new();
+        let private = "version = \"0.0.0\"\npublish = false\n";
+        let inherited = "version.workspace = true\n";
+        let inherited_private = "version.workspace = true\npublish = false\n";
+
+        // A package made publishable at the workspace's version is not a release.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", inherited, private),
+            ("0.8.0", inherited, inherited),
+            None,
+        );
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": false, "version": ""})
+        );
+        assert_eq!(
+            release_commit_version(&context(&project), &sha).unwrap(),
+            None
+        );
+
+        // One made publishable at another version fails, as before, because the publishable packages must share one version.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", inherited, private),
+            ("0.8.0", inherited, "version = \"0.9.0\"\n"),
+            None,
+        );
+        let error = detect(&project, "", &sha).unwrap_err().to_string();
+        assert!(
+            error.contains("publishable workspace packages must share one version"),
+            "{error}"
+        );
+
+        // One made publishable while the workspace version rises is released with the others.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", inherited, private),
+            ("0.9.0", inherited, inherited),
+            Some("v0.9.0"),
+        );
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": true, "version": "0.9.0"})
+        );
+        assert_eq!(
+            release_commit_version(&context(&project), &sha).unwrap(),
+            Some(Version::parse("0.9.0").unwrap())
+        );
+
+        // A package that stops being publishable leaves the comparison, as before, whatever its version becomes.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", inherited, inherited),
+            ("0.8.0", inherited, private),
+            None,
+        );
+        assert_eq!(detect(&project, "", &sha).unwrap()["release"], false);
+
+        // When the packages compared include none that the base could publish, as when those become private, move, or are renamed or removed, all of them are compared, as before. Here the private package shares the base's version, so the version may be neither lowered nor released again; a private package at another version anchors the comparison at that version, as before.
+        let swapped = |environment: &mut Environment, version| {
+            changed_workspace(
+                environment,
+                ("0.8.0", inherited, inherited_private),
+                (version, inherited_private, inherited),
+                None,
+            )
+        };
+        let (project, sha) = swapped(&mut environment, "0.8.0");
+        assert_eq!(detect(&project, "", &sha).unwrap()["release"], false);
+        let (project, sha) = swapped(&mut environment, "0.5.0");
+        let error = detect(&project, "", &sha).unwrap_err().to_string();
+        assert!(
+            error.contains("workspace version 0.5.0 is lower than previous version 0.8.0"),
+            "{error}"
+        );
+        let project = Project::new();
+        project.write("releases.md", "# Releases\n");
+        two_package_workspace(&project, ("0.8.0", inherited, inherited_private));
+        prepare_workspace(&project, &mut environment);
+        initialize_git(&project, false);
+        git_ok(&project, &["mv", "first", "moved"]);
+        two_package_workspace(&project, ("0.5.0", inherited, inherited));
+        fs::remove_dir_all(project.root().join("first")).unwrap();
+        project.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"moved\", \"second\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.5.0\"\nedition = \"2024\"\n",
+        );
+        let sha = commit_message(&project, "Move the first package.");
+        let error = detect(&project, "", &sha).unwrap_err().to_string();
+        assert!(
+            error.contains("workspace version 0.5.0 is lower than previous version 0.8.0"),
+            "{error}"
+        );
+
+        // The packages that the base could publish still have to share one version there.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", inherited, "version = \"0.7.0\"\n"),
+            ("0.8.0", inherited, inherited),
+            None,
+        );
+        let error = detect(&project, "", &sha).unwrap_err().to_string();
+        assert!(
+            error.contains("previous publishable packages did not share one version: 0.7.0, 0.8.0"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn compares_every_package_when_the_base_could_publish_none() {
+        let mut environment = Environment::new();
+        let private = "version.workspace = true\npublish = false\n";
+        let inherited = "version.workspace = true\n";
+
+        // Making the only publishable package publishable at the base's version is not a release, as for a package joining others.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", private, private),
+            ("0.8.0", inherited, private),
+            None,
+        );
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": false, "version": ""})
+        );
+
+        // The private version still anchors the comparison.
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", private, private),
+            ("0.5.0", inherited, private),
+            None,
+        );
+        let error = detect(&project, "", &sha).unwrap_err().to_string();
+        assert!(
+            error.contains("workspace version 0.5.0 is lower than previous version 0.8.0"),
+            "{error}"
+        );
+        let (project, sha) = changed_workspace(
+            &mut environment,
+            ("0.8.0", private, private),
+            ("0.9.0", inherited, private),
+            Some("v0.9.0"),
+        );
+        assert_eq!(
+            detect(&project, "", &sha).unwrap(),
+            json!({"release": true, "version": "0.9.0"})
+        );
+    }
+
+    #[test]
+    fn reads_publish_as_cargo_metadata_does() {
+        let workspace = |source: &str| parse_manifest(source, "workspace manifest").unwrap();
+        let publishing = workspace("[workspace.package]\npublish = [\"crates-io\"]\n");
+        let private = workspace("[workspace.package]\npublish = false\n");
+        let unset = workspace("[workspace.package]\nversion = \"1.0.0\"\n");
+        fn package(document: &DocumentMut) -> Option<&Table> {
+            document["workspace"]["package"].as_table()
+        }
+
+        for (publish, workspace_package, expected) in [
+            ("", None, true),
+            ("publish = true\n", None, true),
+            ("publish = false\n", package(&publishing), false),
+            ("publish = []\n", None, false),
+            ("publish = [\"crates-io\"]\n", None, true),
+            ("publish = [\"internal\", \"crates-io\"]\n", None, true),
+            ("publish = [\"internal\"]\n", None, false),
+            ("publish.workspace = true\n", package(&publishing), true),
+            ("publish = { workspace = true }\n", package(&private), false),
+            // Cargo rejects these, so no base has them; like `workspace_packages`, they are read as publishable.
+            ("publish.workspace = true\n", package(&unset), true),
+            ("publish.workspace = true\n", None, true),
+            ("publish.workspace = false\n", package(&private), true),
+            ("publish = \"crates-io\"\n", None, true),
+        ] {
+            let manifest = parse_manifest(
+                &format!("[package]\nname = \"fixture\"\n{publish}"),
+                "fixture manifest",
+            )
+            .unwrap();
+            assert_eq!(
+                publishable(&manifest, workspace_package),
+                expected,
+                "{publish}"
+            );
+        }
+        let inline = parse_manifest(
+            "package = { name = \"fixture\", publish = false }\n",
+            "fixture manifest",
+        )
+        .unwrap();
+        assert!(!publishable(&inline, None));
+        assert!(publishable(&DocumentMut::new(), package(&private)));
+
+        // The base's `[workspace.package]` decides an inherited setting.
+        let mut environment = Environment::new();
+        let project = Project::new();
+        project.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"first\", \"second\"]\nresolver = \"3\"\n\n[workspace.package]\nversion = \"0.8.0\"\nedition = \"2024\"\npublish = false\n",
+        );
+        project.write(
+            "first/Cargo.toml",
+            "[package]\nname = \"first\"\nversion.workspace = true\nedition.workspace = true\npublish = true\n",
+        );
+        project.write("first/src/lib.rs", "// first\n");
+        project.write(
+            "second/Cargo.toml",
+            "[package]\nname = \"second\"\nversion = \"0.0.0\"\nedition.workspace = true\npublish.workspace = true\n",
+        );
+        project.write("second/src/lib.rs", "// second\n");
+        prepare_workspace(&project, &mut environment);
+        let base = initialize_git(&project, false);
+        project.write(
+            "second/Cargo.toml",
+            "[package]\nname = \"second\"\nversion.workspace = true\nedition.workspace = true\npublish = true\n",
+        );
+        assert_eq!(
+            previous_versions(&context(&project), &base).unwrap(),
+            Some("0.8.0".to_owned())
         );
     }
 

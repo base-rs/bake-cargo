@@ -166,6 +166,18 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.16.0
+
+**Breaking changes**
+
+- the tasks add a merge queue by default, and a managed branch ruleset that already has one gets the standard parameters. Nothing in base-rs changes, because base-markdown's and tomori's queues already use them. The tasks also refuse a required check that no job reports in a workflow that runs on `merge_group`. With the default `--checks`, that includes a project without a `test-result` job. Add `merge_group: {types: [checks_requested]}` to the `on:` of `test.yml` and any other workflow with a required job (the generated `publish.yml` has it), or pass `--checks` for the checks its jobs report, merge that, then run the setup again from an up-to-date checkout. Only a repository that cannot have a merge queue, such as one owned by a user or a private repository on a plan without merge queues, should pass `--merge-queue false`. ([#96](https://github.com/base-rs/bake-cargo/pull/96))
+
+**Changes**
+
+- Compare release versions only across the packages that the base could already publish. ([#98](https://github.com/base-rs/bake-cargo/pull/98))
+- Give the branch ruleset a merge queue by default in `cargo:setup:github:apply`. ([#96](https://github.com/base-rs/bake-cargo/pull/96))
+- Update serde to 1.0.230, replacing the yanked 1.0.229. ([#95](https://github.com/base-rs/bake-cargo/pull/95))
+
 ### v0.15.0
 
 **Breaking changes**
@@ -181,11 +193,6 @@ See [releases.md](releases.md) for the full release history.
 - Give every step of the generated release artifacts workflow a timeout, 5 minutes, or 30 for the build, so that a stalled step fails in minutes rather than at its job's timeout. ([#90](https://github.com/base-rs/bake-cargo/pull/90))
 - Give every step of the generated publishing workflow a timeout, 5 minutes, or 10 for the tests, so that a stalled step fails in minutes rather than at its job's timeout. ([#89](https://github.com/base-rs/bake-cargo/pull/89))
 - Update bake to 0.30. ([#88](https://github.com/base-rs/bake-cargo/pull/88))
-
-### v0.14.0
-
-- Mark the release tasks text, and require bake 0.29. ([#86](https://github.com/base-rs/bake-cargo/pull/86))
-- Update the task tooling to bake 0.25, bake-cargo 0.13.1, and base-project 0.1.16. ([#85](https://github.com/base-rs/bake-cargo/pull/85))
 
 <!-- bake-readme:releases:end -->
 

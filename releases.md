@@ -1,5 +1,10 @@
 # Releases
 
+## v0.16.1
+
+- Allow auto-merge in `cargo:setup:github:apply`, so that `gh pr merge` can add a pull request to the merge queue. ([#101](https://github.com/base-rs/bake-cargo/pull/101))
+- Update bake-releases to 0.3.15, base-project to 0.2.0, bake-test to 0.4.3 and bake to 0.30.1. ([#100](https://github.com/base-rs/bake-cargo/pull/100))
+
 ## v0.16.0
 
 **Breaking changes**

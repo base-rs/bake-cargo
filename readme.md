@@ -166,6 +166,11 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.16.1
+
+- Allow auto-merge in `cargo:setup:github:apply`, so that `gh pr merge` can add a pull request to the merge queue. ([#101](https://github.com/base-rs/bake-cargo/pull/101))
+- Update bake-releases to 0.3.15, base-project to 0.2.0, bake-test to 0.4.3 and bake to 0.30.1. ([#100](https://github.com/base-rs/bake-cargo/pull/100))
+
 ### v0.16.0
 
 **Breaking changes**
@@ -187,12 +192,6 @@ See [releases.md](releases.md) for the full release history.
 **Changes**
 
 - Publish a release when its pull request merges, with no `Release:` trailer or environment approval. ([#93](https://github.com/base-rs/bake-cargo/pull/93))
-
-### v0.14.1
-
-- Give every step of the generated release artifacts workflow a timeout, 5 minutes, or 30 for the build, so that a stalled step fails in minutes rather than at its job's timeout. ([#90](https://github.com/base-rs/bake-cargo/pull/90))
-- Give every step of the generated publishing workflow a timeout, 5 minutes, or 10 for the tests, so that a stalled step fails in minutes rather than at its job's timeout. ([#89](https://github.com/base-rs/bake-cargo/pull/89))
-- Update bake to 0.30. ([#88](https://github.com/base-rs/bake-cargo/pull/88))
 
 <!-- bake-readme:releases:end -->
 

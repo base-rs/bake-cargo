@@ -12,6 +12,7 @@ mod cargo_support;
 mod crates_io;
 mod github;
 mod lockfiles;
+mod merge_queue;
 mod release;
 mod release_tag;
 
@@ -214,8 +215,12 @@ pub mod setup {
     pub mod github {
         use super::super::*;
 
-        /// Show the desired repository rulesets and the environment, which deploys only from `--branch` and has no required reviewers.
+        /// Show the desired repository rulesets, with a merge queue unless `--merge-queue false`, and the environment, which deploys only from `--branch` and has no required reviewers.
         #[bake::task]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "a task takes each of its options as an argument"
+        )]
         pub fn plan(
             context: &mut Context,
             #[bake(default = "")] repository: String,
@@ -224,6 +229,7 @@ pub mod setup {
             checks: Vec<String>,
             wait_timer: Option<u32>,
             #[bake(default = "crates-io")] environment: String,
+            #[bake(default = true)] merge_queue: bool,
         ) -> Result<Value> {
             let repository = github_helpers::Repository::resolve(context, &repository)?;
             warn_about_reviewer_metadata(context);
@@ -233,21 +239,26 @@ pub mod setup {
                 return Err(Error::new("the workspace has no publishable packages"));
             }
             let checks = github_helpers::effective_checks(&checks);
-            let rulesets =
-                github_helpers::plan_rulesets(context, &repository, &branch, approvals, &checks)?;
-            Ok(github_helpers::setup_plan(
-                &repository,
-                &branch,
-                &rulesets,
+            let setup = github_helpers::Setup {
+                branch: &branch,
+                approvals,
+                checks: &checks,
                 wait_timer,
-                &environment,
-            ))
+                environment: &environment,
+                merge_queue,
+            };
+            let rulesets = github_helpers::plan_rulesets(context, &repository, &setup)?;
+            Ok(github_helpers::setup_plan(&repository, &setup, &rulesets))
         }
 
         /// Apply the managed rulesets and create or update the environment.
         ///
-        /// Run `cargo:setup:github:plan` first and review its output. The environment deploys only from `--branch`: that branch policy is saved and read back before any required reviewers are removed, and when it cannot be confirmed, the task fails with the reviewers still in place. Merging a release pull request is the decision to publish, so the environment has no required reviewers.
+        /// Run `cargo:setup:github:plan` first and review its output. Unless `--merge-queue false` is passed, which is only for a repository that cannot have a merge queue, such as one owned by a user or a private repository on a plan without merge queues, the branch ruleset has the standard merge queue, and the task refuses, before changing anything, when a required check is reported by no job of a workflow in the checkout that runs on `merge_group`. Run it from an up-to-date checkout of `--branch`, whose workflows the merge queue runs. The environment deploys only from `--branch`: that branch policy is saved and read back before any required reviewers are removed, and when it cannot be confirmed, the task fails with the reviewers still in place. Merging a release pull request is the decision to publish, so the environment has no required reviewers.
         #[bake::task]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "a task takes each of its options as an argument"
+        )]
         pub fn apply(
             context: &mut Context,
             #[bake(default = "")] repository: String,
@@ -256,6 +267,7 @@ pub mod setup {
             checks: Vec<String>,
             wait_timer: Option<u32>,
             #[bake(default = "crates-io")] environment: String,
+            #[bake(default = true)] merge_queue: bool,
         ) -> Result<Value> {
             let repository = github_helpers::Repository::resolve(context, &repository)?;
             warn_about_reviewer_metadata(context);
@@ -264,11 +276,14 @@ pub mod setup {
             github_helpers::apply_setup(
                 context,
                 &repository,
-                &branch,
-                approvals,
-                &checks,
-                wait_timer,
-                &environment,
+                &github_helpers::Setup {
+                    branch: &branch,
+                    approvals,
+                    checks: &checks,
+                    wait_timer,
+                    environment: &environment,
+                    merge_queue,
+                },
             )
         }
 
@@ -856,6 +871,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap_err()
             .to_string()
@@ -912,6 +928,7 @@ mod task_tests {
             Vec::new(),
             None,
             "crates-io".to_owned(),
+            false,
         )
         .unwrap();
         assert_eq!(plan["repository"], "socketry/fixture");
@@ -943,6 +960,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap_err()
             .to_string()
@@ -963,6 +981,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap(),
             plan
@@ -994,6 +1013,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap_err()
             .to_string();
@@ -1016,6 +1036,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap_err()
             .to_string();
@@ -1034,6 +1055,7 @@ mod task_tests {
                     Vec::new(),
                     None,
                     "crates-io".to_owned(),
+                    false,
                 )
                 .is_err()
             );
@@ -1062,6 +1084,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             ),
             setup::github::apply(
                 &mut context,
@@ -1071,6 +1094,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             ),
         ] {
             assert!(
@@ -1103,6 +1127,7 @@ mod task_tests {
             Vec::new(),
             None,
             "crates-io".to_owned(),
+            false,
         )
         .unwrap();
         assert!(result.get("branch_ruleset").is_some());
@@ -1126,6 +1151,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .unwrap_err()
             .to_string()
@@ -1261,6 +1287,7 @@ mod task_tests {
                 Vec::new(),
                 None,
                 "crates-io".to_owned(),
+                false,
             )
             .is_err()
         );

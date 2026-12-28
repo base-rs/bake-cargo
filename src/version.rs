@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, Item, Table, Value as TomlValue, value};
+use toml_edit::{DocumentMut, Item, TableLike, Value as TomlValue};
 
 use crate::cargo_support::{WorkspacePackage, workspace_packages};
 
@@ -236,14 +236,15 @@ fn update_package_version(
     current: Version,
     target: Version,
 ) -> Result<()> {
-    let Some(package) = document.get_mut("package").and_then(Item::as_table_mut) else {
-        return Ok(());
-    };
-    let Some(version) = package.get("version") else {
+    let Some(version) = document
+        .get_mut("package")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|package| package.get_mut("version"))
+    else {
         return Ok(());
     };
     if version.as_str() == Some(&current.to_string()) {
-        document["package"]["version"] = value(target.to_string());
+        replace_string(version, target.to_string());
     } else if version
         .as_table_like()
         .and_then(|table| table.get("workspace"))
@@ -264,7 +265,6 @@ fn update_workspace_version(
     current: Version,
     target: Version,
 ) -> Result<()> {
-    // Cargo also accepts `workspace` and `workspace.package` as inline tables.
     let Some(version) = document
         .get_mut("workspace")
         .and_then(Item::as_table_like_mut)
@@ -279,10 +279,11 @@ fn update_workspace_version(
             "[workspace.package].version is not the expected workspace version {current}"
         )));
     }
-    *version = value(target.to_string());
+    replace_string(version, target.to_string());
     Ok(())
 }
 
+// Cargo accepts every table in a manifest either as a `[header]` table or as an inline one, so the tables below are all read as `TableLike`.
 fn update_local_dependency_versions(
     document: &mut DocumentMut,
     target: Version,
@@ -290,39 +291,40 @@ fn update_local_dependency_versions(
 ) {
     update_dependency_groups(document.as_table_mut(), target, package_names);
 
-    if let Some(workspace) = document.get_mut("workspace").and_then(Item::as_table_mut) {
+    if let Some(workspace) = document
+        .get_mut("workspace")
+        .and_then(Item::as_table_like_mut)
+    {
         update_dependency_groups(workspace, target, package_names);
     }
 
-    if let Some(targets) = document.get_mut("target").and_then(Item::as_table_mut) {
+    if let Some(targets) = document.get_mut("target").and_then(Item::as_table_like_mut) {
         for (_, configuration) in targets.iter_mut() {
-            if let Some(configuration) = configuration.as_table_mut() {
+            if let Some(configuration) = configuration.as_table_like_mut() {
                 update_dependency_groups(configuration, target, package_names);
             }
         }
     }
 }
 
-fn update_dependency_groups(table: &mut Table, target: Version, package_names: &HashSet<&str>) {
+fn update_dependency_groups(
+    table: &mut dyn TableLike,
+    target: Version,
+    package_names: &HashSet<&str>,
+) {
     for group_name in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if let Some(group) = table.get_mut(group_name).and_then(Item::as_table_mut) {
+        if let Some(group) = table.get_mut(group_name).and_then(Item::as_table_like_mut) {
             for (name, specification) in group.iter_mut() {
-                let name = name.get();
-                if let Some(specification) = specification.as_table_mut() {
-                    update_table_dependency(specification, name, target, package_names);
-                } else if let Some(specification) = specification
-                    .as_value_mut()
-                    .and_then(TomlValue::as_inline_table_mut)
-                {
-                    update_inline_dependency(specification, name, target, package_names);
+                if let Some(specification) = specification.as_table_like_mut() {
+                    update_dependency(specification, name.get(), target, package_names);
                 }
             }
         }
     }
 }
 
-fn update_table_dependency(
-    dependency: &mut Table,
+fn update_dependency(
+    dependency: &mut dyn TableLike,
     name: &str,
     target: Version,
     package_names: &HashSet<&str>,
@@ -332,28 +334,23 @@ fn update_table_dependency(
         .and_then(Item::as_str)
         .unwrap_or(name);
     if package_names.contains(package_name)
-        && let Some(current) = dependency.get("version").and_then(Item::as_str)
+        && let Some(version) = dependency.get_mut("version")
+        && let Some(current) = version.as_str()
     {
-        dependency["version"] = value(bumped_requirement(current, target));
+        let requirement = bumped_requirement(current, target);
+        replace_string(version, requirement);
     }
 }
 
-fn update_inline_dependency(
-    dependency: &mut toml_edit::InlineTable,
-    name: &str,
-    target: Version,
-    package_names: &HashSet<&str>,
-) {
-    let package_name = dependency
-        .get("package")
-        .and_then(TomlValue::as_str)
-        .unwrap_or(name);
-    if package_names.contains(package_name)
-        && let Some(current) = dependency.get("version").and_then(TomlValue::as_str)
-    {
-        let requirement = bumped_requirement(current, target);
-        dependency.insert("version", TomlValue::from(requirement));
-    }
+/// Replace the string in `item` with `replacement`, keeping the formatting around it, so that only the string changes in the manifest, whether it is in a `[header]` table or an inline one.
+fn replace_string(item: &mut Item, replacement: String) {
+    let decor = item
+        .as_value()
+        .map(|value| value.decor().clone())
+        .unwrap_or_default();
+    let mut replacement = TomlValue::from(replacement);
+    *replacement.decor_mut() = decor;
+    *item = Item::Value(replacement);
 }
 
 /// The requirement on a bumped workspace package: the new version, keeping a single leading `=`, `^`, `~`, or `>=` operator, so an exact pin between packages that must release together stays exact.
@@ -765,6 +762,216 @@ mod tests {
             document["build-dependencies"]["second"]["version"].as_str(),
             Some("1.2.4")
         );
+    }
+
+    /// A manifest table: its key, its values, with `{v}` standing for the version, and its tables.
+    struct ManifestTable {
+        key: &'static str,
+        values: &'static [(&'static str, &'static str)],
+        tables: Vec<ManifestTable>,
+    }
+
+    /// How a table is spelled: inline, with every table in it inline too, or as a `[header]` table, with a spelling for each of its tables.
+    #[derive(Clone)]
+    enum Spelling {
+        Inline,
+        Header(Vec<Spelling>),
+    }
+
+    fn table(
+        key: &'static str,
+        values: &'static [(&'static str, &'static str)],
+        tables: Vec<ManifestTable>,
+    ) -> ManifestTable {
+        ManifestTable {
+            key,
+            values,
+            tables,
+        }
+    }
+
+    /// Every way to spell `table` as a `[header]` table: a spelling for each of its tables.
+    fn header_spellings(table: &ManifestTable) -> Vec<Vec<Spelling>> {
+        let mut headers = vec![Vec::new()];
+        for child in &table.tables {
+            let child_spellings: Vec<_> = std::iter::once(Spelling::Inline)
+                .chain(header_spellings(child).into_iter().map(Spelling::Header))
+                .collect();
+            headers = headers
+                .into_iter()
+                .flat_map(|prefix: Vec<Spelling>| {
+                    child_spellings.iter().map(move |spelling| {
+                        let mut spelled = prefix.clone();
+                        spelled.push(spelling.clone());
+                        spelled
+                    })
+                })
+                .collect();
+        }
+        headers
+    }
+
+    /// The manifest text for a table, either with the usual spacing or `compact`, with no spaces in inline tables and a comment after each value in a `[header]` table.
+    struct Style {
+        compact: bool,
+        version: &'static str,
+    }
+
+    impl Style {
+        fn value(&self, value: &str) -> String {
+            value.replace("{v}", self.version)
+        }
+
+        fn inline_table(&self, table: &ManifestTable) -> String {
+            let assign = if self.compact { "=" } else { " = " };
+            let entries: Vec<_> = table
+                .values
+                .iter()
+                .map(|(key, value)| format!("{key}{assign}{}", self.value(value)))
+                .chain(
+                    table
+                        .tables
+                        .iter()
+                        .map(|child| format!("{}{assign}{}", child.key, self.inline_table(child))),
+                )
+                .collect();
+            if self.compact {
+                format!("{{{}}}", entries.join(","))
+            } else {
+                format!("{{ {} }}", entries.join(", "))
+            }
+        }
+
+        fn header_table(
+            &self,
+            table: &ManifestTable,
+            path: &str,
+            spellings: &[Spelling],
+            manifest: &mut String,
+        ) {
+            let comment = if self.compact { " # kept" } else { "" };
+            if !path.is_empty() {
+                manifest.push_str(&format!("[{path}]\n"));
+            }
+            for (key, value) in table.values {
+                manifest.push_str(&format!("{key} = {}{comment}\n", self.value(value)));
+            }
+            let children = table.tables.iter().zip(spellings);
+            for (child, spelling) in children.clone() {
+                if let Spelling::Inline = spelling {
+                    manifest.push_str(&format!(
+                        "{} = {}{comment}\n",
+                        child.key,
+                        self.inline_table(child)
+                    ));
+                }
+            }
+            for (child, spelling) in children {
+                if let Spelling::Header(spellings) = spelling {
+                    let path = match path {
+                        "" => child.key.to_owned(),
+                        _ => format!("{path}.{}", child.key),
+                    };
+                    self.header_table(child, &path, spellings, manifest);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bumps_versions_in_every_mix_of_header_and_inline_tables() {
+        let dependency = |key, values| table(key, values, Vec::new());
+        let manifest = table(
+            "",
+            &[],
+            vec![
+                table(
+                    "package",
+                    &[("name", "\"first\""), ("version", "\"{v}\"")],
+                    Vec::new(),
+                ),
+                table(
+                    "dependencies",
+                    &[],
+                    vec![
+                        dependency(
+                            "alias",
+                            &[("package", "\"second\""), ("version", "\"{v}\"")],
+                        ),
+                        dependency(
+                            "unrelated",
+                            &[("package", "\"other\""), ("version", "\"3.0.0\"")],
+                        ),
+                    ],
+                ),
+                table(
+                    "dev-dependencies",
+                    &[],
+                    vec![dependency(
+                        "second",
+                        &[("version", "\"={v}\""), ("path", "\"../second\"")],
+                    )],
+                ),
+                table(
+                    "build-dependencies",
+                    &[],
+                    vec![dependency("second", &[("version", "\"~{v}\"")])],
+                ),
+                table(
+                    "workspace",
+                    &[],
+                    vec![
+                        table("package", &[("version", "\"{v}\"")], Vec::new()),
+                        table(
+                            "dependencies",
+                            &[],
+                            vec![dependency(
+                                "second",
+                                &[("version", "\"{v}\""), ("path", "\"second\"")],
+                            )],
+                        ),
+                    ],
+                ),
+                table(
+                    "target",
+                    &[],
+                    vec![table(
+                        "'cfg(unix)'",
+                        &[],
+                        vec![table(
+                            "dependencies",
+                            &[],
+                            vec![dependency(
+                                "second-target",
+                                &[("package", "\"second\""), ("version", "\">={v}\"")],
+                            )],
+                        )],
+                    )],
+                ),
+            ],
+        );
+        let current = Version::parse("0.1.0").unwrap();
+        let target = Version::parse("0.2.0").unwrap();
+
+        let mut count = 0;
+        // The document itself is always a header table.
+        for (spellings, compact) in header_spellings(&manifest)
+            .into_iter()
+            .flat_map(|spellings| [(spellings.clone(), false), (spellings, true)])
+        {
+            let [source, expected] = ["0.1.0", "0.2.0"].map(|version| {
+                let mut text = String::new();
+                Style { compact, version }.header_table(&manifest, "", &spellings, &mut text);
+                text
+            });
+            let mut document: DocumentMut = source.parse().unwrap();
+            update_package_version(&mut document, current, target).unwrap();
+            update_workspace_version(&mut document, current, target).unwrap();
+            update_local_dependency_versions(&mut document, target, &HashSet::from(["second"]));
+            assert_eq!(document.to_string(), expected, "from:\n{source}");
+            count += 1;
+        }
+        assert_eq!(count, 2 * 3150);
     }
 
     #[test]

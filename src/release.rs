@@ -123,6 +123,12 @@ fn open_pull_request(
     let branch = format!("release-{tag}");
     let subject = bump.subject();
     run(context, "git", &["switch", "--create", &branch])?;
+    // The version hook may have created the release notes, as `releases:update`
+    // does for a project's first release, and `commit --all` leaves out
+    // untracked files.
+    if context.root().join("releases.md").exists() {
+        run(context, "git", &["add", "--", "releases.md"])?;
+    }
     run(context, "git", &["commit", "--all", "--message", &subject])?;
 
     let prepared = package(context, &version).map_err(|error| {
@@ -432,6 +438,14 @@ mod tests {
         use serde_json::json;
         use std::process::Command;
 
+        /// The hook of a project whose first release creates `releases.md`.
+        #[bake::task(name = "cargo:after_version_bump")]
+        fn create_notes(context: &mut Context, version: String) -> Result<()> {
+            let notes = format!("## v{version}\n\n- A change.\n");
+            std::fs::write(context.root().join("releases.md"), notes).unwrap();
+            Ok(())
+        }
+
         #[bake::task(name = "cargo:after_version_bump")]
         fn rename_unreleased(context: &mut Context, version: String) -> Result<()> {
             let path = context.root().join("releases.md");
@@ -503,6 +517,18 @@ mod tests {
                     &["commit", "--quiet", "--message", "Initial commit."],
                 );
                 Self { project, origin }
+            }
+
+            /// [`Fixture::new`] without a tracked `releases.md`, as before a project's first release.
+            fn without_notes(environment: &mut Environment) -> Self {
+                let fixture = Self::new(environment);
+                let root = fixture.project.root();
+                git(root, &["rm", "--quiet", "releases.md"]);
+                git(
+                    root,
+                    &["commit", "--quiet", "--message", "Remove the notes."],
+                );
+                fixture
             }
 
             fn context(&self) -> Context {
@@ -602,6 +628,53 @@ mod tests {
                     "{gh_arguments}"
                 );
             }
+        }
+
+        #[test]
+        fn commits_release_notes_that_the_hook_creates() {
+            let mut environment = Environment::new();
+            let fixture = Fixture::without_notes(&mut environment);
+            let mut registry = Registry::new();
+            registry.register(create_notes_task()).unwrap();
+            let mut context = registry.context(fixture.project.root());
+            super::super::patch(&mut context, "main".to_owned()).unwrap();
+
+            let root = fixture.project.root();
+            assert_eq!(
+                git(
+                    root,
+                    &[
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                        "--",
+                        "releases.md"
+                    ]
+                ),
+                ""
+            );
+            assert_eq!(
+                git(
+                    fixture.origin.root(),
+                    &["show", "release-v1.2.4:releases.md"]
+                ),
+                "## v1.2.4\n\n- A change."
+            );
+        }
+
+        #[test]
+        fn a_release_without_notes_fails_after_its_commit() {
+            let mut environment = Environment::new();
+            let fixture = Fixture::without_notes(&mut environment);
+            let mut context = Registry::new().context(fixture.project.root());
+            let error = super::super::patch(&mut context, "main".to_owned()).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("releases.md"), "{error}");
+            assert!(
+                error.contains("remains on the release-v1.2.4 branch"),
+                "{error}"
+            );
+            assert_eq!(fixture.gh_arguments(), "");
         }
 
         #[test]
@@ -758,6 +831,15 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("git switch")
+            );
+
+            let fixture = Fixture::new(&mut environment);
+            environment.set("BAKE_TEST_GIT_FAILURE", "add");
+            assert!(
+                super::super::patch(&mut fixture.context(), "main".to_owned())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("git add -- releases.md failed")
             );
 
             let fixture = Fixture::new(&mut environment);

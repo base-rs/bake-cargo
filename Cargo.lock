@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "bake-cargo"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "bake",
  "bake-license",

@@ -1,5 +1,9 @@
 # Releases
 
+## v0.16.2
+
+- Commit the release notes that the version hook creates for a project's first release. ([#106](https://github.com/base-rs/bake-cargo/pull/106))
+
 ## v0.16.1
 
 - Bump versions in inline manifest tables as in header ones. ([#104](https://github.com/base-rs/bake-cargo/pull/104))

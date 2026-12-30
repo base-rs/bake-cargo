@@ -166,6 +166,10 @@ Prepare a release with `cargo bake cargo:release:patch` (or `minor`, `major`, or
 
 See [releases.md](releases.md) for the full release history.
 
+### v0.16.2
+
+- Commit the release notes that the version hook creates for a project's first release. ([#106](https://github.com/base-rs/bake-cargo/pull/106))
+
 ### v0.16.1
 
 - Bump versions in inline manifest tables as in header ones. ([#104](https://github.com/base-rs/bake-cargo/pull/104))
@@ -184,16 +188,6 @@ See [releases.md](releases.md) for the full release history.
 - Compare release versions only across the packages that the base could already publish. ([#98](https://github.com/base-rs/bake-cargo/pull/98))
 - Give the branch ruleset a merge queue by default in `cargo:setup:github:apply`. ([#96](https://github.com/base-rs/bake-cargo/pull/96))
 - Update serde to 1.0.230, replacing the yanked 1.0.229. ([#95](https://github.com/base-rs/bake-cargo/pull/95))
-
-### v0.15.0
-
-**Breaking changes**
-
-- Releases need regenerated workflows. After updating, run `cargo bake cargo:setup:workflow --force true`, first running `cargo bake cargo:setup:artifacts --force true --environment NAME --secrets NAME` in the same pull request when the project attaches release artifacts, because the earlier artifacts workflow cannot be called; then run `cargo bake cargo:setup:github:apply`, and again with `--environment NAME` for the signing environment, which restricts each environment to `main` and removes its required reviewers. The setup tasks no longer take `--reviewers`, and `bake.release.reviewers` in Cargo metadata is ignored with a warning. `cargo:publish:pending` is removed, so an earlier `publish.yml` fails until it is regenerated; regenerate the workflows in the same pull request that updates Bake Cargo. The managed branch ruleset now requires its checks to be reported by GitHub Actions, so a `--checks` name reported by another app or as a commit status can no longer be required. `cargo:bootstrap` no longer takes a package. Release commits no longer carry a `Release:` trailer, and `cargo:release:bump` no longer accepts the current version. ([#93](https://github.com/base-rs/bake-cargo/pull/93))
-
-**Changes**
-
-- Publish a release when its pull request merges, with no `Release:` trailer or environment approval. ([#93](https://github.com/base-rs/bake-cargo/pull/93))
 
 <!-- bake-readme:releases:end -->
 
